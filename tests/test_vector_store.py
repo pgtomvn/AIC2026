@@ -20,6 +20,7 @@ from src.indexing.vector_store import (
     VectorStore,
     batch_collection_name,
     collection_batch_token,
+    qdrant_collection_storage_options,
 )
 
 
@@ -127,6 +128,121 @@ def make_store(client, **kwargs) -> VectorStore:
     store = VectorStore(vector_size=4, **kwargs)
     store._client = client
     return store
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (
+            {"rescore": False, "oversampling": None, "hnsw_ef": 64},
+            models.SearchParams(
+                hnsw_ef=64, quantization=models.QuantizationSearchParams(rescore=False)
+            ),
+        ),
+        (
+            {"rescore": True, "oversampling": 2.5},
+            models.SearchParams(
+                quantization=models.QuantizationSearchParams(rescore=True, oversampling=2.5)
+            ),
+        ),
+        ({"hnsw_ef": 64}, models.SearchParams(hnsw_ef=64)),
+        ({"rescore": None, "oversampling": None, "hnsw_ef": None}, None),
+        (None, None),
+    ],
+)
+def test_vbs_search_parameters_reach_visual_queries_only(options, expected) -> None:
+    from src.runtime import build_pipeline
+    from src.utils.io_helpers import load_config
+
+    config = load_config()
+    qdrant = config["services"]["qdrant"]
+    if options is None:
+        qdrant.pop("vbs_search", None)
+    else:
+        qdrant["vbs_search"] = options
+    for batch in ("aic26-b2", "vbs-v3c"):
+        config["runtime"]["default_batch_id"] = batch
+        router = build_pipeline(config).dense_channels[0].store
+        client = FakeQdrantClient(exists=True)
+        router._client = client
+        vector = np.ones(router.vector_size)
+        router.search(vector, filters={"batch_id": batch})
+        if batch == "vbs-v3c" and expected is not None:
+            assert client.queries[0]["search_params"] == expected
+        else:
+            assert "search_params" not in client.queries[0]
+        router.for_batch(batch).search(vector, exact=True)
+        assert client.queries[1]["search_params"] == models.SearchParams(
+            exact=True, quantization=models.QuantizationSearchParams(ignore=True)
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"rescore": "false"},
+        {"oversampling": float("nan")},
+        {"oversampling": 0.5},
+        {"hnsw_ef": True},
+        {"hnsw_ef": 0},
+        {"hnsw_eff": 64},
+    ],
+)
+def test_invalid_vbs_parameters_rejected_before_query(invalid) -> None:
+    with pytest.raises(ValueError, match="vbs_search"):
+        make_store(FakeQdrantClient(), vbs_search=invalid).search(np.ones(4))
+
+
+def test_shared_qdrant_applies_search_parameters_only_to_vbs_collections() -> None:
+    router = BatchVectorStore(
+        url="http://127.0.0.1:6333", collection_template="frames_{batch}", vector_size=4,
+        vbs_search={"hnsw_ef": 64},
+    )
+    client = FakeQdrantClient(exists=True)
+    router._client = client
+    router.search(np.ones(4), filters={"batch_id": ["vbs-v3c", "aic26-b2"]})
+    assert client.queries[0]["search_params"] == models.SearchParams(hnsw_ef=64)
+    assert "search_params" not in client.queries[1]
+
+
+def test_shared_runtime_with_aic_default_routes_vbs_options_by_query_batch() -> None:
+    from src.runtime import build_pipeline
+    from src.utils.io_helpers import load_config
+
+    config = load_config()
+    config["runtime"]["default_batch_id"] = "aic26-b2"
+    config["services"]["qdrant"].update(vbs_http_port=None, vbs_search={"hnsw_ef": 64})
+    router = build_pipeline(config).dense_channels[0].store
+    router._client = client = FakeQdrantClient(exists=True)
+    router.search(np.ones(router.vector_size), filters={"batch_id": ["vbs-v3c", "aic26-b2"]})
+    assert client.queries[0].get("search_params") == models.SearchParams(hnsw_ef=64)
+    assert "search_params" not in client.queries[1]
+
+
+def test_vbs_runtime_and_extraction_transport_deadlines(monkeypatch) -> None:
+    from scripts.index_vectors import vbs_vector_probe
+    from src.indexing.vector_store import qdrant_for_batch
+    from src.runtime import build_pipeline
+    from src.utils.io_helpers import load_config
+
+    config = load_config()
+    config["runtime"]["default_batch_id"] = "vbs-v3c"
+    options = config["services"]["qdrant"]
+    options["vbs_http_port"] = 6343
+    deadlines = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            deadlines.append(kwargs["timeout"])
+
+    monkeypatch.setattr(qdrant_client, "QdrantClient", Client)
+    build_pipeline(config).dense_channels[0].store.for_batch("vbs-v3c")._connect()
+    vbs_vector_probe(config, "vbs-v3c")._connect()
+    assert deadlines == [8, 60]
+    assert qdrant_for_batch(options, "aic26-b2", interactive=True).get("timeout_seconds") == options.get("timeout_seconds")
+    assert qdrant_for_batch({**options, "vbs_http_port": None}, "vbs-v3c", interactive=True)["timeout_seconds"] == 8
+    with pytest.raises(ValueError, match="vbs_search_timeout_seconds"):
+        qdrant_for_batch({**options, "vbs_search_timeout_seconds": False}, "vbs-v3c", interactive=True)
 
 
 class TestVectorStore:
@@ -270,6 +386,31 @@ class TestVectorStore:
             "shot_id",
         }
 
+    @pytest.mark.parametrize("on_disk", [False, True])
+    def test_hnsw_storage_sets_explicit_placement_on_create(self, on_disk) -> None:
+        client = FakeQdrantClient()
+        store = make_store(client, hnsw_on_disk=on_disk)
+        store.create_collection()
+        assert client.created[0]["hnsw_config"].on_disk is on_disk
+
+    @pytest.mark.parametrize("on_disk", [False, True])
+    def test_hnsw_storage_must_match_before_reusing_collection(self, on_disk) -> None:
+        client = FakeQdrantClient(exists=True)
+        store = make_store(client, hnsw_on_disk=on_disk)
+        info = client.get_collection()
+        info.config.hnsw_config = SimpleNamespace(on_disk=on_disk)
+        client.get_collection = lambda **kwargs: info
+        store.create_collection()
+        info.config.hnsw_config.on_disk = not on_disk
+        with pytest.raises(ValueError, match="hnsw_config.on_disk"):
+            store.create_collection()
+
+    @pytest.mark.parametrize("setting", ["false", 0, None])
+    def test_hnsw_storage_requires_explicit_boolean(self, setting) -> None:
+        config = {"batch_storage": {"vbs-*": {"hnsw_on_disk": setting}}}
+        with pytest.raises(ValueError, match="hnsw_on_disk"):
+            qdrant_collection_storage_options(config, "vbs-mvk2")
+
     def test_recreate_deletes_existing_collection(self) -> None:
         client = FakeQdrantClient(exists=True)
         store = make_store(client)
@@ -360,6 +501,11 @@ class TestVectorStore:
 
         assert client.calls[0]["query_vector"] == [1.0, 1.0, 1.0, 1.0]
         assert results[0]["id"] == "7"
+        assert "search_params" not in client.calls[0]
+        store.search(np.ones(4, dtype=np.float32), top_k=3, exact=True)
+        assert client.calls[1]["search_params"] == models.SearchParams(
+            exact=True, quantization=models.QuantizationSearchParams(ignore=True)
+        )
 
     def test_count_returns_exact_count(self) -> None:
         client = FakeQdrantClient()
@@ -783,6 +929,16 @@ class TestBatchVectorStore:
         assert len(created) == 1
         assert all(client is clients[0] for client in clients)
 
+    def test_default_search_preserves_three_argument_stores(self, monkeypatch) -> None:
+        routed = BatchVectorStore(
+            url="http://127.0.0.1:6333", collection_template="frames_{batch}", vector_size=4
+        )
+        routed._client = FakeQdrantClient(exists=True)
+        hit = {"id": "frame", "score": 0.8}
+        stub = SimpleNamespace(search=lambda vector, top_k, filters: [hit])
+        monkeypatch.setattr(routed, "_store", lambda name: stub)
+        assert routed.search(np.ones(4), filters={"batch_id": "vbs-v3c"}) == [hit]
+
     def test_search_routes_filters_and_merges_requested_batches(self) -> None:
         client = RoutedQdrantClient()
         routed = BatchVectorStore(
@@ -930,3 +1086,12 @@ class TestBatchVectorStore:
         assert points[0]["payload"]["batch_id"] == "aic26-b2"
         assert len(client.retrieves) == 1
         assert "aic26-b2" in client.retrieves[0]["collection_name"]
+
+
+def test_default_vbs_search_depth_exceeds_the_visual_candidate_count() -> None:
+    # Qdrant raises a smaller ef to the requested count, so such a value has no effect.
+    from src.utils.io_helpers import load_config
+
+    config = load_config()
+    depth = config["services"]["qdrant"]["vbs_search"]["hnsw_ef"]
+    assert depth is not None and depth > config["retrieval"]["candidate_depths"]["visual"]

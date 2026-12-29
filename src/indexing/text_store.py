@@ -73,15 +73,20 @@ class TextStore:
         url: str = "http://localhost:7700",
         api_key: Optional[str] = None,
         index_name: str = "aic2026_text",
+        *,
+        task_timeout_ms: int = _TASK_TIMEOUT_MS,
     ) -> None:
         if not url:
             raise ValueError("url must not be empty")
         if not index_name:
             raise ValueError("index_name must not be empty")
+        if task_timeout_ms <= 0:
+            raise ValueError("task_timeout_ms must be positive")
 
         self.url = url
         self.api_key = api_key
         self.index_name = index_name
+        self.task_timeout_ms = int(task_timeout_ms)
         self._client: Any = None
         self._index: Any = None
         self._primary_key = "id"
@@ -121,7 +126,7 @@ class TextStore:
 
         task = self._get_client().wait_for_task(
             int(task_uid),
-            timeout_in_ms=_TASK_TIMEOUT_MS,
+            timeout_in_ms=self.task_timeout_ms,
             interval_in_ms=_TASK_POLL_INTERVAL_MS,
         )
         status = self._task_value(task, "status")
@@ -275,10 +280,13 @@ class TextStore:
             raise ValueError("normalized document IDs must be unique within an add call")
 
         index = self._fetch_index()
+        queued_tasks: list[tuple[Any, str]] = []
         for start in range(0, len(prepared_documents), batch_size):
             stop = min(start + batch_size, len(prepared_documents))
             task_info = index.add_documents(prepared_documents[start:stop])
-            self._wait_for_task(task_info, f"add documents {start}:{stop}")
+            queued_tasks.append((task_info, f"add documents {start}:{stop}"))
+        for task_info, operation in queued_tasks:
+            self._wait_for_task(task_info, operation)
 
     def search(
         self,

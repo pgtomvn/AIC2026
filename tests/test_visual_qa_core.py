@@ -104,6 +104,40 @@ def test_canonical_image_resolver_handles_local_and_zip_exif_with_bounds(
     assert variant_result.content_sha256 == local_result.content_sha256
 
 
+def test_explicit_relocated_keyframe_zip_matches_probe_read_and_readiness(tmp_path):
+    from src.utils.io_helpers import configured_media_roots
+
+    root = tmp_path / "project"
+    root.mkdir()
+    name = "Keyframes_L21.zip"
+    copy = tmp_path / "moved" / name
+    copy.parent.mkdir()
+    member = "keyframes/L21_V001/001.jpg"
+    with zipfile.ZipFile(copy, "w") as zipped:
+        zipped.writestr(member, _jpeg_bytes())
+    uri = f"zip://{root / name}!/{member}"
+    # Allowing a directory never opts into searching it by filename.
+    assert not CanonicalImageResolver((root, copy.parent)).source_uri_resolvable(uri)
+    settings = {"data": {"allowed_media_roots": [str(copy)]}}
+    resolver = CanonicalImageResolver(configured_media_roots(settings, project_root=root))
+    assert resolver.source_uri_resolvable(uri)
+    assert resolver.resolve(_frame(uri)).mime_type == "image/jpeg"
+    direct = f"zip://{copy}!/{member}"
+    assert resolver.probe(_frame(uri)).source_revision == resolver.probe(_frame(direct)).source_revision
+    assert not resolver.source_uri_resolvable(f"zip://{root / 'nested' / name}!/{member}")
+    assert not resolver.source_uri_resolvable(f"zip://{tmp_path / name}!/{member}")
+    assert not resolver.source_uri_resolvable(f"zip://{root / name}!/../{member}")
+    other = tmp_path / "ambiguous" / name
+    assert not CanonicalImageResolver((root, copy, other)).source_uri_resolvable(uri)
+    # A present project ZIP wins, even if its contents are incomplete.
+    with zipfile.ZipFile(root / name, "w") as zipped:
+        zipped.writestr("unrelated.jpg", _jpeg_bytes())
+    assert not resolver.source_uri_resolvable(uri)
+    with pytest.raises(CanonicalImageError):
+        resolver.resolve(_frame(uri))
+    resolver.close()
+
+
 def test_canonical_image_resolver_rejects_escape_oversize_and_invalid_content(
     tmp_path: Path,
 ) -> None:

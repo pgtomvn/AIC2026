@@ -2,13 +2,30 @@
 
 `retrieval.metadata_resolution` accepts `scalar` (legacy rollback path),
 `batched` (all KIS modes, experimental), or `asr_only_batched` (explicit ASR-only
-requests; automatic/visual retain the exact legacy resolver). These resolve anchors
+requests with the VBS exception below). These resolve anchors
 through the same artifact repository. Frame 0 is valid. Missing direct anchors
 use the existing nearest-frame method, including its earlier-frame tie break.
 
+With `retrieval.vbs_batch_anchors: true` and a non-scalar resolver, VBS text
+hits also share metadata reads in automatic search. The resolver first groups
+direct frame identities. For missing anchors it computes each segment midpoint
+and reuses one SQLite connection per group of up to 100 distinct video/time pairs
+in the same batch. A single distinct anchor uses the scalar distance query.
+For 2–100 anchors a single statement seeks both timestamp bounds in
+`idx_canonical_frames_timestamp` and fetches only the nearest row for each
+match. Equal distances prefer the earlier timestamp. Repeated timestamps
+prefer the lowest source frame index, even for the lower bound. Missing
+videos are omitted. No new index or schema migration is needed.
+The request cache is thread-local. It keeps neither scores
+nor text evidence. AIC and B02 keep the configured resolution policy.
+To disable only the VBS exception set `retrieval.vbs_batch_anchors: false` and
+restart the API. No index rebuild is needed.
+
 The initial all-mode trial failed strict evidence invariance because the existing
-20 ms advanced spatial/color deadline varies across requests. It was withdrawn;
-do not activate all-mode batching from its speed numbers alone.
+20 ms advanced spatial/color deadline varies across requests. It was withdrawn.
+The VBS exception was checked separately on frozen inputs with full evidence
+comparison. Live results can still vary with the verification budget and ongoing
+ingestion. Keep all-mode batching experimental.
 
 The batch implementation deduplicates identities, reads at most 100 per SQLite
 query, and memoizes missing/nearest lookups within one thread's current KIS

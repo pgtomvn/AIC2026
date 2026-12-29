@@ -75,8 +75,10 @@ def fuse(
         sources[key].add(source)
         return key
 
+    conventional_ranks: dict[tuple[Any, ...], int] = {}
     for rank, hit in enumerate(conventional, 1):
-        add(hit, weights.conventional / (k + rank), "conventional")
+        key = add(hit, weights.conventional / (k + rank), "conventional")
+        conventional_ranks.setdefault(key, rank)
 
     by_video: dict[tuple[Any, Any], list[tuple[Any, ...]]] = {}
     for key, row in rows.items():
@@ -122,6 +124,7 @@ def fuse(
     for rank, key in enumerate(ordered, 1):
         row = rows[key]
         row["rank"] = rank
+        row["conventional_rank"] = conventional_ranks.get(key)
         row["fused_score"] = round(scores[key], 6)
         row["sources"] = sorted(sources[key])
         result.append(row)

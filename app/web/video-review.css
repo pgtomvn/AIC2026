@@ -1,0 +1,95 @@
+#video-review {
+  width: min(1440px, 96vw);
+  max-width: 96vw;
+  height: min(960px, 94dvh);
+  max-height: 94dvh;
+  padding: 0;
+  color: var(--ink);
+  background: #f5faf7;
+  overflow: hidden;
+}
+#video-review[open] { display: flex; flex-direction: column; }
+#video-review::backdrop { background: #081e19b8; }
+.vr-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#video-review header { background: #123d31; color: #fff; padding: 12px 18px; flex-wrap: nowrap; }
+#vr-title { font-size: 17px; margin: 0; white-space: nowrap; }
+#vr-scope { color: #c5e7d4; margin: 0 auto 0 6px; overflow-wrap: anywhere; font-size: 13px; }
+#video-review header .ghost { background: #ffffff16; color: white; font-size: 20px; padding: 0 9px 4px; }
+#video-review .primary { margin: 0; padding: 9px 13px; }
+#video-review .ghost:hover { background-color: #d7efde; color: #143e2b; }
+#vr-search { padding: 14px 18px 6px; }
+#video-review input:not([type="range"]), #vr-budget {
+  border: 1px solid #b9d7c5; padding: 9px; border-radius: 8px; background: white; min-width: 0;
+}
+#vr-extra { width: 100%; }
+#vr-budget { width: auto; }
+#vr-question, #vr-alternate, #vr-seek { flex: 1; min-width: 0; }
+#vr-transport { display: flex; gap: 4px; }
+#vr-transport button {
+  display: grid; place-items: center; width: 34px; height: 34px; padding: 0;
+  font-size: 24px; line-height: 1; font-family: "Segoe UI Symbol", sans-serif;
+}
+#vr-transport #vr-play { font-size: 14px; background: var(--accent); color: white; }
+#vr-transport #vr-play:hover:not(:disabled) { background: #17633e; }
+#vr-seek { accent-color: var(--accent); cursor: pointer; margin: 0; padding: 0; height: 34px; }
+#vr-target { width: 101px; font-variant-numeric: tabular-nums; }
+.vr-notice { padding: 0 18px 8px; min-height: 30px; font-size: 13px; color: #3c6350; }
+.vr-notice:has(#vr-status:empty):has(#vr-stop[hidden]) { display: none; }
+#vr-stop, #vr-restore { color: var(--accent); text-decoration: underline; font-size: 13px; }
+#vr-body { display: grid; grid-template-columns: minmax(0, 43%) minmax(0, 1fr); min-height: 0; flex: 1; border-top: 1px solid #cee3d7; }
+#vr-review, #vr-browse { min-width: 0; min-height: 0; padding: 16px 18px; }
+#vr-review { overflow: auto; background: white; border-right: 1px solid #cee3d7; }
+#vr-review .vr-line { font-size: 13px; }
+#vr-photo {
+  display: block; padding: 0; width: 100%; height: min(34dvh, 345px); background: #0e1916;
+  color: white; border-radius: 10px; overflow: hidden; cursor: zoom-in;
+}
+#vr-photo img { width: 100%; height: 100%; object-fit: contain; }
+#vr-caption { padding: 9px 0; color: #234c3c; font-variant-numeric: tabular-nums; font-weight: 600; }
+#vr-asr { margin: 12px 0; padding: 9px 12px; background: #eff6f1; border-radius: 8px; max-height: 6em; overflow: auto; line-height: 1.45; overflow-wrap: anywhere; }
+.vr-heading { justify-content: space-between; }
+#vr-tray { display: flex; overflow-x: auto; gap: 6px; padding: 6px 0; margin-bottom: 8px; }
+#vr-tray .vr-tile { width: 98px; flex: none; font-size: 11px; }
+#vr-transfer { color: #476751; margin-right: auto; }
+#vr-result { margin-top: 10px; padding: 14px; background: #f4f7ed; border: 1px solid #c8d8aa; border-radius: 8px; overflow-wrap: anywhere; }
+#vr-result button { margin: 3px; }
+#vr-browse { display: flex; flex-direction: column; gap: 12px; }
+.vr-tabs { gap: 3px; }
+.vr-tabs button { padding: 7px 10px; border-radius: 7px; color: #38614c; font-weight: 600; }
+.vr-tabs button[aria-pressed=true] { background: #184f3a; color: #fff; }
+#vr-grid {
+  display: grid; flex: 1; grid-template-columns: repeat(auto-fill, minmax(146px, 1fr)); gap: 9px;
+  /* Let long result sets scroll instead of shrinking every clipped button to fit. */
+  grid-auto-rows: max-content;
+  align-content: start; min-height: 0; overflow: auto; padding: 3px; overscroll-behavior: contain;
+}
+.vr-tile { position: relative; background: white; border-radius: 9px; padding: 0; border: 2px solid #dbe9e0; overflow: hidden; font-size: 12px; }
+.vr-tile:hover { border-color: #70b08f; }
+.vr-tile[aria-current=true] { border-color: #15804d; background: #15804d; color: white; }
+.vr-tile img, .vr-missing { display: block; width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #101a16; color: white; }
+.vr-tile span { display: block; padding: 4px 0; font-variant-numeric: tabular-nums; }
+.vr-tile b { position: absolute; top: 4px; left: 4px; font-size: 11px; background: #fff; color: #1a6440; padding: 2px 6px; border-radius: 5px; }
+.vr-pages { justify-content: space-between; font-size: 13px; color: #43634e; }
+@media (min-width: 801px) and (max-height: 590px) {
+  #video-review header { padding-block: 6px; }
+  #vr-search { padding-block: 7px 3px; }
+  #vr-browse { gap: 6px; padding-block: 8px; }
+  #vr-grid { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); }
+}
+@media (max-width: 800px), (max-height: 490px) {
+  #video-review[open] { overflow: auto; display: block; }
+  #vr-body { display: block; }
+  #vr-review, #vr-browse { padding: 12px; }
+  #vr-browse { height: 75dvh; min-height: 375px; }
+  #vr-grid { grid-template-columns: repeat(auto-fill, minmax(123px, 1fr)); }
+  #vr-search { padding: 10px 12px; }
+  #vr-question { flex-basis: 100%; }
+  #vr-scope { font-size: 11px; }
+  #vr-photo { height: auto; aspect-ratio: 16/9; }
+  .vr-tabs button { padding: 7px; font-size: 13px; }
+}
+@media (max-width: 480px) {
+  #vr-jump { display: grid; grid-template-columns: auto 1fr auto; }
+  #vr-seek { grid-column: 2 / -1; }
+  #vr-target { grid-column: 1 / 3; width: 100%; }
+}

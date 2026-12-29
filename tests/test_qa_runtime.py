@@ -70,6 +70,33 @@ def test_runtime_batch_validation_accepts_registered_native_batch(tmp_path: Path
         context.validate_batch_filters("aic26-b2")
 
 
+def test_vbs_timelines_are_local_and_independent_across_batches(tmp_path: Path) -> None:
+    config = _config(tmp_path, "laptop")
+    config["runtime"]["default_batch_id"] = "vbs-v3c"
+    config["retrieval"]["vbs_all_batches"]["enabled"] = True
+    context = build_runtime(config)
+    batches = context.default_search_batches
+    assert batches == ("vbs-v3c", "vbs-mvk1", "vbs-mvk2")
+    cores = [context.trake_pipeline.pipeline_for_batch(b) for b in batches]
+    assert len({id(core.trajectory_cache) for core in cores}) == 3
+    assert all(core.trajectory_cache.snapshot()["state"] == "idle" for core in cores)
+    for batch in batches:
+        spec = config["readiness"]["batches"][batch]
+        assert spec["trake_enabled"] and spec["workflows"]["trake"] == ["visual"]
+    assert config["services"]["dres"]["profiles"]["vbs2027"]["trake_enabled"] is False
+
+
+def test_vbs_combined_runtime_uses_only_mvk1_object_archive(tmp_path: Path) -> None:
+    config = _config(tmp_path, "laptop")
+    config["runtime"]["default_batch_id"] = "vbs-v3c"
+    config["retrieval"]["vbs_all_batches"]["enabled"] = True
+    context = build_runtime(config)
+    archive = context.pipeline.advanced_reranker.object_archive
+    assert archive.batch_id == "vbs-mvk1"
+    assert archive.archive_path == CONFIG_DIR.parent / "data/graphs/vbs-mvk1/objects.zip"
+    assert all(channel.name != "objects" for channel in context.pipeline.lexical_channels)
+
+
 def test_runtime_propagates_qdrant_grpc_without_connecting(tmp_path: Path) -> None:
     config = _config(tmp_path, "laptop")
     config["services"]["qdrant"]["prefer_grpc"] = True

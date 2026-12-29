@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-$digest'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>V3C $video · Step review</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0 auto; width: min(96%, 1460px); background: #f1f5f3; color: #18332e; font: 15px/1.5 system-ui, sans-serif }
+h1 { margin: 20px 0 4px; font-size: 24px; letter-spacing: -.03em }
+p { margin: 4px 0 20px; color: #485f58 }
+section { margin: 0 0 26px; background: white; padding: 14px; border: 1px solid #dce6e2; border-radius: 12px }
+h2 { margin: 0; color: #07704f; font-size: 19px }
+h3 { font-size: 15px; font-weight: 550; margin: 14px 0 6px; overflow-wrap: anywhere }
+.film { display: flex; gap: 5px; overflow: auto; padding: 3px; scroll-snap-type: x proximity }
+button { cursor: pointer; border-radius: 7px; border: 2px solid transparent; background: #f1f5f3; color: #344940; padding: 3px; font: 600 12px/1.9 system-ui, sans-serif; font-variant-numeric: tabular-nums }
+.film button { flex: 1 0 142px; scroll-snap-align: center }
+button:focus-visible { outline: 2px solid #1465cd }
+button[data-start] { border-color: #7b968d }
+button[aria-pressed="true"] { background: #07553f; color: white; border-color: #07553f }
+img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: black; border-radius: 4px }
+footer { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 12px }
+.reset { padding: 5px 12px; font-size: 14px }
+output { font-variant-numeric: tabular-nums; font-weight: 550; overflow-wrap: anywhere }
+output.invalid { color: #9a321b }
+@media (max-width: 560px) { section { padding: 10px } h1 { font-size: 21px } }
+</style>
+</head>
+<body data-span="$span">
+<h1>EviBind · V3C $video · Step review</h1>
+<p>Pick one frame per step. Each strip moves independently. Times are from the local MP4.
+Start marks the original suggestion. Changes stay on this page and never submit a result.</p>
+$sections
+<script>
+"use strict";
+for (const section of document.querySelectorAll("section")) {
+  const rows = [...section.querySelectorAll("article")];
+  const output = section.querySelector("output");
+  function report() {
+    const selected = rows.map(row => row.querySelector('[aria-pressed="true"]'));
+    const times = selected.map(b => Number(b.dataset.ms));
+    const ordered = times.every((t,i) => !i || t > times[i-1]);
+    const span = times.at(-1) - times[0];
+    const warning = !ordered ? "Check step order" :
+      span > Number(document.body.dataset.span) ? "Exceeds time limit" : "";
+    output.classList.toggle("invalid", !!warning);
+    output.textContent = (warning || (span / 1000).toFixed(3) + " s") +
+      " · " + selected.map(b => b.querySelector("time").textContent).join(" → ");
+  }
+  function select(row, next) {
+    const current = row.querySelector('[aria-pressed="true"]');
+    current.setAttribute("aria-pressed", "false");
+    next.setAttribute("aria-pressed", "true");
+    const film = row.querySelector(".film");
+    film.scrollLeft += next.getBoundingClientRect().left - film.getBoundingClientRect().left
+      - (film.clientWidth - next.offsetWidth) / 2;
+  }
+  function reset() {
+    for (const row of rows) select(row, row.querySelector("[data-start]"));
+    report();
+  }
+  for (const row of rows) {
+    row.querySelector('[aria-pressed="true"]').setAttribute("data-start", "");
+    for (const button of row.querySelectorAll("button")) {
+      button.addEventListener("click", () => { select(row, button); report(); });
+    }
+  }
+  section.querySelector(".reset").addEventListener("click", reset);
+  reset();
+}
+</script>
+</body>
+</html>

@@ -225,9 +225,54 @@ def load_config(config_name: str = "settings.yaml") -> dict[str, Any]:
             str(runtime["default_batch_id"])
         )
 
+    data_cfg = config.get("data")
+    if isinstance(data_cfg, dict):
+        media_roots_env = _configured_value("AIC_MEDIA_ROOTS", dotenv_data)
+        if media_roots_env is not None:
+            existing_roots = list(data_cfg.get("allowed_media_roots") or ())
+            for item in media_roots_env.split(";"):
+                cleaned = item.strip()
+                if cleaned and cleaned not in existing_roots:
+                    existing_roots.append(cleaned)
+            data_cfg["allowed_media_roots"] = existing_roots
+        vbs_root_env = _configured_value("AIC_VBS_DATA_ROOT", dotenv_data)
+        if vbs_root_env is not None:
+            data_cfg["vbs_data_root"] = vbs_root_env
+        embeddings_env = _configured_value("AIC_EMBEDDINGS_DIR", dotenv_data)
+        if embeddings_env is not None:
+            data_cfg["embeddings"] = embeddings_env
+
+    for name, field in (("AIC_VIDEO_REVIEW", "enabled"), ("AIC_VIDEO_SEARCH", "search")):
+        value = _configured_value(name, dotenv_data)
+        if value is not None:
+            config.setdefault("video_qa", {})[field] = value.casefold() in {"1", "true", "yes", "on"}
+
+    vbs_all_env = _configured_value("AIC_VBS_ALL_BATCHES", dotenv_data)
+    if vbs_all_env is not None:
+        retrieval_cfg = config.setdefault("retrieval", {})
+        if isinstance(retrieval_cfg, dict):
+            vbs_all = retrieval_cfg.setdefault("vbs_all_batches", {})
+            if isinstance(vbs_all, dict):
+                vbs_all["enabled"] = vbs_all_env.casefold() not in {
+                    "0",
+                    "false",
+                    "no",
+                    "off",
+                    "disabled",
+                }
+
+    include_lhe = _configured_value("AIC_VBS_INCLUDE_LHE", dotenv_data)
+    if include_lhe is not None:
+        vbs_all = config.setdefault("retrieval", {}).setdefault("vbs_all_batches", {})
+        vbs_all["include_lhe"] = include_lhe.casefold() in {"1", "true", "yes", "on"}
+
     services = config.get("services")
     if not isinstance(services, dict):
         return config
+
+    vbs_port = _configured_value("AIC_VBS_QDRANT_PORT", dotenv_data)
+    if vbs_port is not None and isinstance(services.get("qdrant"), dict):
+        services["qdrant"]["vbs_http_port"] = int(vbs_port)
 
     for service in services.values():
         if not isinstance(service, dict):
@@ -243,6 +288,41 @@ def load_config(config_name: str = "settings.yaml") -> dict[str, Any]:
                 service[setting_name] = value
 
     return config
+
+
+def configured_media_roots(
+    config: Mapping[str, Any] | None = None,
+    *,
+    project_root: Path = PROJECT_ROOT,
+) -> tuple[Path, ...]:
+    """Return deduplicated approved media roots, always led by ``project_root``."""
+
+    resolved_project = Path(project_root).resolve()
+    roots: list[Path] = [resolved_project]
+    seen: set[Path] = {resolved_project}
+    if not isinstance(config, Mapping):
+        return tuple(roots)
+    data_cfg = config.get("data")
+    if not isinstance(data_cfg, Mapping):
+        return tuple(roots)
+    raw_entries: list[str] = []
+    allowed = data_cfg.get("allowed_media_roots")
+    if isinstance(allowed, str):
+        raw_entries.extend(part.strip() for part in allowed.split(";") if part.strip())
+    elif isinstance(allowed, (list, tuple, set, frozenset)):
+        raw_entries.extend(str(part).strip() for part in allowed if str(part).strip())
+    vbs_root = data_cfg.get("vbs_data_root")
+    if isinstance(vbs_root, str) and vbs_root.strip():
+        raw_entries.append(vbs_root.strip())
+    for raw in raw_entries:
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = resolved_project / candidate
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return tuple(roots)
 
 
 def resolve_path(relative_path: str) -> Path:

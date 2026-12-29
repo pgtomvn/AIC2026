@@ -6,11 +6,15 @@ first operation that needs the service creates the client.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import ipaddress
+import math
+import os
 import re
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import RLock
 from typing import Any, Optional
@@ -80,6 +84,33 @@ def _is_literal_loopback_http(url: str) -> bool:
         return False
 
 
+def qdrant_for_batch(
+    options: Mapping[str, Any], batch_id: str | None, *, interactive: bool = False
+) -> dict[str, Any]:
+    """Resolve both transports together without modifying the shared AIC configuration."""
+    result = dict(options)
+    if not batch_id or not batch_id.startswith("vbs-"):
+        result.pop("vbs_search", None)
+        return result
+    key = "vbs_search_timeout_seconds" if interactive else "vbs_timeout_seconds"
+    timeout = options.get(key, 8 if interactive else 60)
+    if type(timeout) is not int or timeout < 1:
+        raise ValueError(f"{key} must be a positive integer")
+    result["timeout_seconds"] = timeout
+    port = options.get("vbs_http_port")
+    if port is None:
+        return result
+    if type(port) is not int or not 1024 <= port <= 65534:
+        raise ValueError("vbs_http_port must be an integer between 1024 and 65534")
+    url = urlsplit(str(options.get("url", "")))
+    if url.hostname in {"localhost", "127.0.0.1", "::1"} and (
+        {port, port + 1} & {url.port, options.get("grpc_port")}
+    ):
+        raise ValueError("VBS ports must be separate from AIC Qdrant")
+    result.update(url=f"http://127.0.0.1:{port}", grpc_port=port + 1)
+    return result
+
+
 def collection_batch_token(batch_id: str) -> str:
     """Return a stable, Qdrant-safe token that preserves batch identity.
 
@@ -109,6 +140,73 @@ def batch_collection_name(collection_template: str, batch_id: str) -> str:
     return name
 
 
+def qdrant_collection_storage_options(
+    qdrant_config: Mapping[str, Any] | None,
+    batch_id: str | None = None,
+) -> dict[str, Any]:
+    """Resolve optional on-disk and scalar-quantization flags for ``batch_id``."""
+
+    if not isinstance(qdrant_config, Mapping) or not batch_id:
+        return {}
+    batch_storage = qdrant_config.get("batch_storage")
+    if not isinstance(batch_storage, Mapping):
+        return {}
+    matched: Mapping[str, Any] | None = None
+    if batch_id in batch_storage and isinstance(batch_storage[batch_id], Mapping):
+        matched = batch_storage[batch_id]
+    else:
+        for pattern, candidate in batch_storage.items():
+            if isinstance(pattern, str) and isinstance(candidate, Mapping):
+                if fnmatch.fnmatchcase(batch_id, pattern):
+                    matched = candidate
+                    break
+    if matched is None:
+        return {}
+    options: dict[str, Any] = {}
+    if "on_disk" in matched:
+        options["on_disk"] = bool(matched["on_disk"])
+    if "hnsw_on_disk" in matched:
+        if not isinstance(matched["hnsw_on_disk"], bool):
+            raise ValueError("hnsw_on_disk must be a boolean")
+        options["hnsw_on_disk"] = matched["hnsw_on_disk"]
+    raw_quant = matched.get("scalar_quantization")
+    if isinstance(raw_quant, str) and raw_quant.strip().casefold() not in {"", "none", "off"}:
+        options["scalar_quantization"] = raw_quant.strip().casefold()
+    if "quantization_always_ram" in matched:
+        options["quantization_always_ram"] = bool(matched["quantization_always_ram"])
+    if matched.get("quantization_quantile") is not None:
+        options["quantization_quantile"] = float(matched["quantization_quantile"])
+    return options
+
+
+def _vbs_search_params(options: Mapping[str, Any] | None) -> Any:
+    """Keep the client defaults unless the experiment explicitly sets an ANN option."""
+    if options is None:
+        return None
+    if not isinstance(options, Mapping) or set(options) - {"rescore", "oversampling", "hnsw_ef"}:
+        raise ValueError("vbs_search accepts only rescore, oversampling and hnsw_ef")
+    rescore = options.get("rescore")
+    oversampling = options.get("oversampling")
+    hnsw_ef = options.get("hnsw_ef")
+    if rescore is None and oversampling is None and hnsw_ef is None:
+        return None
+    if rescore is not None and not isinstance(rescore, bool):
+        raise ValueError("vbs_search.rescore must be a boolean")
+    if oversampling is not None and (
+        type(oversampling) not in (int, float) or not math.isfinite(oversampling) or oversampling < 1
+    ):
+        raise ValueError("vbs_search.oversampling must be finite and at least 1")
+    if hnsw_ef is not None and (type(hnsw_ef) is not int or hnsw_ef < 1):
+        raise ValueError("vbs_search.hnsw_ef must be a positive integer")
+
+    from qdrant_client import models
+
+    quantization = None
+    if rescore is not None or oversampling is not None:
+        quantization = models.QuantizationSearchParams(rescore=rescore, oversampling=oversampling)
+    return models.SearchParams(hnsw_ef=hnsw_ef, quantization=quantization)
+
+
 class VectorStore:
     """Qdrant vector database client wrapper.
 
@@ -129,6 +227,14 @@ class VectorStore:
         api_key: Optional[str] = None,
         prefer_grpc: bool = False,
         grpc_port: int | None = None,
+        *,
+        on_disk: bool = False,
+        hnsw_on_disk: bool | None = None,
+        scalar_quantization: str | None = None,
+        quantization_always_ram: bool = True,
+        quantization_quantile: float = 0.99,
+        timeout_seconds: int | None = None,
+        vbs_search: Mapping[str, Any] | None = None,
     ) -> None:
         if not url:
             raise ValueError("url must not be empty")
@@ -142,6 +248,23 @@ class VectorStore:
             choices = ", ".join(name.title() for name in _DISTANCE_NAMES)
             raise ValueError(f"unsupported distance {distance!r}; expected one of {choices}")
         _validate_grpc_transport(prefer_grpc=prefer_grpc, grpc_port=grpc_port)
+        if not isinstance(on_disk, bool) or (
+            hnsw_on_disk is not None and not isinstance(hnsw_on_disk, bool)
+        ):
+            raise TypeError("on_disk and hnsw_on_disk must be booleans")
+        if not isinstance(quantization_always_ram, bool):
+            raise TypeError("quantization_always_ram must be a boolean")
+        normalized_quant: str | None = None
+        if scalar_quantization is not None:
+            if not isinstance(scalar_quantization, str):
+                raise TypeError("scalar_quantization must be a string or None")
+            cleaned_quant = scalar_quantization.strip().casefold()
+            if cleaned_quant not in {"", "none", "off"}:
+                if cleaned_quant != "int8":
+                    raise ValueError("scalar_quantization must be 'int8' or None")
+                normalized_quant = "int8"
+        if not 0.5 <= float(quantization_quantile) <= 1.0:
+            raise ValueError("quantization_quantile must be between 0.5 and 1.0")
 
         self.url = url
         self.collection_name = collection_name
@@ -150,6 +273,13 @@ class VectorStore:
         self.api_key = api_key
         self.prefer_grpc = prefer_grpc
         self.grpc_port = grpc_port
+        self.on_disk = on_disk
+        self.hnsw_on_disk = hnsw_on_disk
+        self.scalar_quantization = normalized_quant
+        self.quantization_always_ram = quantization_always_ram
+        self.quantization_quantile = float(quantization_quantile)
+        self.timeout_seconds = timeout_seconds
+        self._search_params = _vbs_search_params(vbs_search)
         self._client: Any = None
         self._client_lock = RLock()
 
@@ -163,6 +293,8 @@ class VectorStore:
         }
         if self.grpc_port is not None:
             kwargs["grpc_port"] = self.grpc_port
+        if self.timeout_seconds is not None:
+            kwargs["timeout"] = self.timeout_seconds
         return kwargs
 
     def _connect(self) -> None:
@@ -207,12 +339,31 @@ class VectorStore:
         """Reject accidental reuse of an incompatible collection when inspectable."""
         get_collection = getattr(client, "get_collection", None)
         if not callable(get_collection):
+            if self.scalar_quantization or self.on_disk or self.hnsw_on_disk is not None:
+                raise ValueError("cannot verify existing collection storage settings")
             return
 
         info = get_collection(collection_name=self.collection_name)
         config = getattr(info, "config", None)
         params = getattr(config, "params", None)
         vectors = getattr(params, "vectors", None)
+        if self.on_disk and getattr(vectors, "on_disk", None) is not True:
+            raise ValueError(f"collection {self.collection_name!r} requires vectors.on_disk=true")
+        hnsw = getattr(config, "hnsw_config", None)
+        if self.hnsw_on_disk is not None and getattr(hnsw, "on_disk", None) is not self.hnsw_on_disk:
+            raise ValueError(
+                f"collection {self.collection_name!r} requires "
+                f"hnsw_config.on_disk={str(self.hnsw_on_disk).lower()}"
+            )
+        if self.scalar_quantization:
+            quant = getattr(config, "quantization_config", None)
+            scalar = getattr(quant, "scalar", None)
+            if (getattr(scalar, "type", None) != self.scalar_quantization
+                    or getattr(scalar, "always_ram", None) != self.quantization_always_ram):
+                raise ValueError(
+                    f"collection {self.collection_name!r} requires {self.scalar_quantization} "
+                    f"scalar quantization with always_ram={self.quantization_always_ram}"
+                )
         if vectors is None:
             return
         if isinstance(vectors, Mapping):
@@ -273,13 +424,27 @@ class VectorStore:
             exists = False
 
         if not exists:
-            client.create_collection(
-                collection_name=self.collection_name,
-                vectors_config=models.VectorParams(
-                    size=self.vector_size,
-                    distance=self._distance_model(),
-                ),
-            )
+            vector_kwargs: dict[str, Any] = {
+                "size": self.vector_size,
+                "distance": self._distance_model(),
+            }
+            if self.on_disk:
+                vector_kwargs["on_disk"] = True
+            create_kwargs: dict[str, Any] = {
+                "collection_name": self.collection_name,
+                "vectors_config": models.VectorParams(**vector_kwargs),
+            }
+            if self.hnsw_on_disk is not None:
+                create_kwargs["hnsw_config"] = models.HnswConfigDiff(on_disk=self.hnsw_on_disk)
+            if self.scalar_quantization == "int8":
+                create_kwargs["quantization_config"] = models.ScalarQuantization(
+                    scalar=models.ScalarQuantizationConfig(
+                        type=models.ScalarType.INT8,
+                        quantile=self.quantization_quantile,
+                        always_ram=self.quantization_always_ram,
+                    )
+                )
+            client.create_collection(**create_kwargs)
         else:
             self._validate_existing_collection(client)
 
@@ -302,6 +467,28 @@ class VectorStore:
     def _point_id(self, external_id: str) -> str:
         """Map an arbitrary external string ID to a stable Qdrant UUID."""
         return str(uuid5(NAMESPACE_URL, f"aic2026:qdrant:{self.collection_name}:{external_id}"))
+
+    def missing_points(self, ids: list[str], *, batch_size: int = 512) -> set[str]:
+        """Return absent external IDs without transferring vectors or payloads."""
+        if batch_size < 1 or not ids or not all(ids) or len(set(ids)) != len(ids):
+            raise ValueError("Expected unique nonempty point IDs and a positive batch size")
+        client = self._get_client()
+        missing = set()
+        for start in range(0, len(ids), batch_size):
+            requested = {self._point_id(i): i for i in ids[start : start + batch_size]}
+            points = client.retrieve(
+                collection_name=self.collection_name, ids=list(requested),
+                with_payload=False, with_vectors=False,
+            )
+            found = {str(p["id"] if isinstance(p, Mapping) else p.id) for p in points}
+            if not found <= requested.keys():
+                raise ValueError("Unexpected Qdrant point ID")
+            missing.update(requested[i] for i in requested.keys() - found)
+        return missing
+
+    def has_points(self, ids: list[str], *, batch_size: int = 512) -> bool:
+        """Check every expected external ID, regardless of retrieval order."""
+        return not self.missing_points(ids, batch_size=batch_size)
 
     def upsert(
         self,
@@ -423,8 +610,8 @@ class VectorStore:
     ) -> list[dict]:
         """Return nearest neighbors as ``id``, ``score``, and ``payload`` mappings.
 
-        ``exact`` is reserved for parity/verification tools. Production retrieval keeps the
-        configured ANN path unless a caller explicitly requests an exhaustive search.
+        ``exact=True`` requests an exhaustive search of the original vectors for verification.
+        Ordinary searches keep the configured ANN parameters.
         """
         if top_k <= 0:
             raise ValueError("top_k must be positive")
@@ -444,11 +631,13 @@ class VectorStore:
         query_filter = self._build_filter(filters)
         query = vector.astype(np.float32, copy=False).tolist()
 
-        search_params = None
+        search_params = self._search_params
         if exact:
             from qdrant_client import models
 
-            search_params = models.SearchParams(exact=True)
+            search_params = models.SearchParams(
+                exact=True, quantization=models.QuantizationSearchParams(ignore=True)
+            )
 
         query_points = getattr(client, "query_points", None)
         if callable(query_points):
@@ -624,6 +813,9 @@ class VectorStore:
         client = self._get_client()
         grouped_query = getattr(client, "query_points_groups", None)
         if callable(grouped_query):
+            options = {}
+            if self._search_params is not None:
+                options["search_params"] = self._search_params
             response = grouped_query(
                 collection_name=self.collection_name,
                 query=vector.astype(np.float32, copy=False).tolist(),
@@ -633,6 +825,7 @@ class VectorStore:
                 query_filter=self._build_filter(filters),
                 with_payload=with_payload,
                 with_vectors=with_vectors,
+                **options,
             )
             groups = (
                 response.get("groups", ())
@@ -974,6 +1167,10 @@ class BatchVectorStore:
         api_key: Optional[str] = None,
         prefer_grpc: bool = False,
         grpc_port: int | None = None,
+        batch_storage: Mapping[str, Any] | None = None,
+        vbs_scope: bool | None = None,
+        timeout_seconds: int | None = None,
+        vbs_search: Mapping[str, Any] | None = None,
     ) -> None:
         # Validate the template independently of any real batch.
         batch_collection_name(collection_template, "validation")
@@ -999,10 +1196,28 @@ class BatchVectorStore:
         self.api_key = api_key
         self.prefer_grpc = prefer_grpc
         self.grpc_port = grpc_port
+        self.batch_storage = dict(batch_storage or {})
+        self.vbs_scope = vbs_scope
+        self.vbs_search = vbs_search
+        self.timeout_seconds = timeout_seconds
         self._client: Any = None
         self._client_lock = RLock()
 
-    def _store(self, collection_name: str) -> VectorStore:
+    def _store(self, collection_name: str, *, batch_id: str | None = None) -> VectorStore:
+        storage_opts = (
+            qdrant_collection_storage_options({"batch_storage": self.batch_storage}, batch_id)
+            if self.batch_storage and batch_id
+            else {}
+        )
+        is_vbs = self.vbs_scope
+        if is_vbs is None and self.vbs_search:
+            # Shared instances can return both AIC and VBS names in the same listing.
+            prefix = self.collection_template.partition(_BATCH_PLACEHOLDER)[0]
+            token = batch_id or next(
+                (b for b, name in self.collection_overrides.items() if name == collection_name),
+                collection_name.removeprefix(prefix),
+            )
+            is_vbs = token.startswith("vbs-")
         store = VectorStore(
             url=self.url,
             api_key=self.api_key,
@@ -1011,6 +1226,9 @@ class BatchVectorStore:
             distance=self.distance,
             prefer_grpc=self.prefer_grpc,
             grpc_port=self.grpc_port,
+            timeout_seconds=self.timeout_seconds,
+            vbs_search=self.vbs_search if is_vbs else None,
+            **storage_opts,
         )
         if self._client is not None:
             store._client = self._client
@@ -1019,9 +1237,11 @@ class BatchVectorStore:
     def for_batch(self, batch_id: str) -> VectorStore:
         """Return a normal store bound to one physical batch collection."""
 
-        return self._store(self._collection_for_batch(batch_id))
+        return self._store(self._collection_for_batch(batch_id), batch_id=batch_id)
 
     def _collection_for_batch(self, batch_id: str) -> str:
+        if self.vbs_scope is not None and batch_id.startswith("vbs-") != self.vbs_scope:
+            raise ValueError("batch belongs to the other Qdrant instance")
         return self.collection_overrides.get(
             batch_id, batch_collection_name(self.collection_template, batch_id)
         )
@@ -1034,22 +1254,38 @@ class BatchVectorStore:
                     self._client = probe._get_client()
         return self._client
 
-    def _discover_collection_names(self) -> list[str]:
+    def _listed_collection_names(self) -> list[str]:
         response = self._get_client().get_collections()
         collections = (
             response.get("collections", ())
             if isinstance(response, Mapping)
             else getattr(response, "collections", ())
         )
-        prefix, suffix = self.collection_template.split(_BATCH_PLACEHOLDER)
         names = []
         for item in collections:
             name = item.get("name") if isinstance(item, Mapping) else getattr(item, "name", None)
-            if isinstance(name, str) and name.startswith(prefix) and name.endswith(suffix):
+            if isinstance(name, str):
                 names.append(name)
-        names.extend(name for name in self.collection_overrides.values() if name not in names)
+        return names
+
+    def _discover_collection_names(self) -> list[str]:
+        prefix, suffix = self.collection_template.split(_BATCH_PLACEHOLDER)
+        names = [
+            name for name in self._listed_collection_names()
+            if name.startswith(prefix) and name.endswith(suffix)
+        ]
+        if self.vbs_scope is not None:
+            # AIC may still contain the original VBS pilot after a non-destructive migration.
+            names = [n for n in names if n[len(prefix):].startswith("vbs-") == self.vbs_scope]
+        names.extend(
+            name for batch, name in self.collection_overrides.items()
+            if name not in names and (self.vbs_scope is None or batch.startswith("vbs-") == self.vbs_scope)
+        )
         if self.readable_batches is not None:
-            selected = {self._collection_for_batch(batch) for batch in self.readable_batches}
+            selected = {
+                self._collection_for_batch(batch) for batch in self.readable_batches
+                if self.vbs_scope is None or batch.startswith("vbs-") == self.vbs_scope
+            }
             names = [name for name in names if name in selected]
         return sorted(names)
 
@@ -1070,22 +1306,75 @@ class BatchVectorStore:
             batches = tuple(batch for batch in batches if batch in self.readable_batches)
         return list(dict.fromkeys(self._collection_for_batch(batch) for batch in batches))
 
+    def _search_selected(
+        self,
+        filters: Optional[dict],
+        search: Callable[[VectorStore], list[dict]],
+    ) -> list[dict]:
+        """Optionally list local VBS collections once and overlap two reads, preserving ties."""
+        client = self._get_client()
+        names = self._selected_collection_names(filters)
+        parallel = os.environ.get("AIC_VBS_QDRANT_WORKERS") == "2"
+        if not (
+            self.vbs_scope is True
+            and len(names) > 1
+            and self._requested_batches(filters) is not None
+            and _is_literal_loopback_http(self.url)
+            and (parallel or os.environ.get("AIC_VBS_QDRANT_LIST") == "1")
+        ):
+            hits = []
+            for name in names:
+                if client.collection_exists(collection_name=name):
+                    hits.extend(search(self._store(name)))
+            return hits
+
+        # A new listing for each operation avoids stale state during ingestion.
+        # Aliases may be searchable without appearing in the physical collection list.
+        try:
+            listed = (
+                set(self._listed_collection_names())
+                if callable(getattr(client, "get_collections", None)) else set()
+            )
+        except NotImplementedError:
+            listed = set()
+        available = [
+            name for name in names if name in listed or client.collection_exists(collection_name=name)
+        ]
+        if not parallel or len(available) < 2:
+            return [hit for name in available for hit in search(self._store(name))]
+
+        # map yields results in input order, not completion order, and propagates errors.
+        stores = [self._store(name) for name in available]
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="vbs-read") as pool:
+            return [hit for part in pool.map(search, stores) for hit in part]
+
     def search(
         self,
         query_vector: np.ndarray,
         top_k: int = 100,
         filters: Optional[dict] = None,
+        *,
+        exact: bool = False,
     ) -> list[dict]:
-        """Search selected batch collections and merge compatible cosine scores."""
+        """Merge cosine scores across batches, optionally using exact search in each."""
 
         if top_k <= 0:
             raise ValueError("top_k must be positive")
-        client = self._get_client()
-        hits: list[dict] = []
-        for collection_name in self._selected_collection_names(filters):
-            if not client.collection_exists(collection_name=collection_name):
-                continue
-            hits.extend(self._store(collection_name).search(query_vector, top_k, filters))
+        from src.retrieval.preview import frame_observer
+
+        # Capture once on the request thread, including for parallel VBS reads.
+        observer = frame_observer.get() if self.vbs_scope is True else None
+
+        def read(store: VectorStore) -> list[dict]:
+            if exact:
+                part = store.search(query_vector, top_k, filters, exact=True)
+            else:
+                part = store.search(query_vector, top_k, filters)
+            if observer is not None:
+                observer(part)
+            return part
+
+        hits = self._search_selected(filters, read)
         hits.sort(key=lambda item: (-float(item.get("score", 0.0)), str(item.get("id", ""))))
         return hits[:top_k]
 
@@ -1104,22 +1393,18 @@ class BatchVectorStore:
 
         if top_k_groups < 1:
             raise ValueError("top_k_groups must be positive")
-        client = self._get_client()
-        groups: list[dict[str, Any]] = []
-        for collection_name in self._selected_collection_names(filters):
-            if not client.collection_exists(collection_name=collection_name):
-                continue
-            groups.extend(
-                self._store(collection_name).search_grouped(
-                    query_vector,
-                    group_by=group_by,
-                    top_k_groups=top_k_groups,
-                    group_size=group_size,
-                    filters=filters,
-                    with_vectors=with_vectors,
-                    with_payload=with_payload,
-                )
-            )
+        groups = self._search_selected(
+            filters,
+            lambda store: store.search_grouped(
+                query_vector,
+                group_by=group_by,
+                top_k_groups=top_k_groups,
+                group_size=group_size,
+                filters=filters,
+                with_vectors=with_vectors,
+                with_payload=with_payload,
+            ),
+        )
         groups.sort(key=lambda item: (-float(item["score"]), str(item["group_id"])))
         return groups[:top_k_groups]
 
@@ -1127,6 +1412,31 @@ class BatchVectorStore:
         """Compatibility alias for :meth:`search_grouped`."""
 
         return self.search_grouped(*args, **kwargs)
+
+    def retrieve_frame_vectors_by_id(
+        self, external_ids: list[str], *, batch_id: str
+    ) -> list[dict[str, Any]]:
+        """Read up to 100 exact frame IDs in one batch without a collection scan."""
+        if (
+            not isinstance(batch_id, str)
+            or not batch_id.strip()
+            or (self.readable_batches is not None and batch_id not in self.readable_batches)
+        ):
+            raise ValueError("Unavailable frame vector batch")
+        if (
+            len(external_ids) > 100
+            or any(not isinstance(i, str) or not i.startswith(f"{batch_id}:") for i in external_ids)
+            or len(set(external_ids)) != len(external_ids)
+        ):
+            raise ValueError("Expected unique batch-qualified frame IDs")
+        if not external_ids:
+            return []
+        store = self.for_batch(batch_id)
+        store._client = self._get_client()
+        points = store.retrieve_points_with_vectors([store._point_id(i) for i in external_ids])
+        if [point["id"] for point in points] != external_ids:
+            raise ValueError("Missing or mismatched frame vector")
+        return points
 
     def retrieve_points_with_vectors(
         self,
@@ -1162,7 +1472,20 @@ class BatchVectorStore:
         for name in self._selected_collection_names(filters):
             if not client.collection_exists(collection_name=name):
                 continue
-            if self._store(name).count(filters) > 0:
+            store = self._store(name)
+            # A full filtered count scales with the corpus. This gate needs
+            # only one matching ID. Keep exact counts for coverage checks.
+            if self.vbs_scope is True and callable(getattr(client, "scroll", None)):
+                points, _ = client.scroll(
+                    collection_name=name,
+                    scroll_filter=store._build_filter(filters),
+                    limit=1,
+                    with_payload=False,
+                    with_vectors=False,
+                )
+                if points:
+                    return True
+            elif store.count(filters) > 0:
                 return True
         return False
 

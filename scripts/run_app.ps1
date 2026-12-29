@@ -251,6 +251,15 @@ $env:AIC_LAUNCH_LOCK_SHA256 = $LockHash
 $env:AIC_RUNTIME_STAMP_SHA256 = (Get-FileHash -LiteralPath $StampPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $env:AIC_SOURCE_CONTRACT_SHA256 = $SourceContractHash
 $env:AIC_API_URL = "http://127.0.0.1:$ApiPort"
+$noProxyItems = @()
+if ($env:NO_PROXY) {
+    $noProxyItems = @($env:NO_PROXY -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+foreach ($loopHost in @("127.0.0.1", "localhost", "::1")) {
+    if ($loopHost -notin $noProxyItems) { $noProxyItems += $loopHost }
+}
+$env:NO_PROXY = ($noProxyItems -join ",")
+$env:no_proxy = $env:NO_PROXY
 $env:OLLAMA_URL = "http://127.0.0.1:$OllamaPort"
 $env:OLLAMA_HOST = "127.0.0.1:$OllamaPort"
 $env:OLLAMA_MODELS = Join-Path $ProjectRoot "models/ollama"
@@ -288,7 +297,18 @@ try {
         if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
             throw "Docker is unavailable; services were not started."
         }
-        & docker compose --env-file .env up -d qdrant meilisearch
+        if ($BatchId -like 'vbs-*') {
+            if ($IsWindowsHost) {
+                & $Python scripts/start_vbs_qdrant.py
+                if ($LASTEXITCODE -ne 0) {
+                    throw "VBS Qdrant startup failed. Check the dedicated disk and logs/vbs_qdrant.log."
+                }
+            }
+            & docker compose --env-file .env up -d --no-recreate qdrant meilisearch
+        }
+        else {
+            & docker compose --env-file .env up -d qdrant meilisearch
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "docker compose failed with exit code $LASTEXITCODE."
         }

@@ -13,7 +13,9 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import time
+import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
@@ -260,6 +262,14 @@ class _PreparedTextSegment:
     record_fingerprint: str
 
 
+class _ThreadReader:
+    """Release SQLite file handles when a short-lived search thread exits."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection = connection
+        self.close = weakref.finalize(self, connection.close)
+
+
 class ArtifactRepository:
     """Explicitly initialized canonical frame and text-segment repository."""
 
@@ -271,6 +281,9 @@ class ArtifactRepository:
         self.path = Path(path)
         self.busy_timeout_ms = busy_timeout_ms
         self._initialized = False
+        self._local = threading.local()
+        self._readers: weakref.WeakSet[_ThreadReader] = weakref.WeakSet()
+        self._reader_lock = threading.Lock()
 
     def initialize(self) -> None:
         """Create or validate the schema and enable SQLite WAL mode."""
@@ -315,11 +328,49 @@ class ArtifactRepository:
             connection.close()
         self._initialized = True
 
-    def _connection(self) -> sqlite3.Connection:
+    def _require_initialized(self) -> None:
         if not self._initialized:
             raise RepositoryNotInitialized(
                 "ArtifactRepository.initialize() must be called before storage access"
             )
+
+    def read_connection(self) -> sqlite3.Connection:
+        """Borrow this thread's read-only connection. The repository owns its lifetime."""
+        self._require_initialized()
+        reader = getattr(self._local, "reader", None)
+        if reader is not None:
+            return reader.connection
+        connection = sqlite3.connect(
+            f"{self.path.absolute().as_uri()}?mode=ro",
+            uri=True,
+            timeout=self.busy_timeout_ms / 1_000,
+            isolation_level=None,
+            check_same_thread=False,  # The API shutdown thread closes all readers.
+        )
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms:d}")
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA cache_size=-65536")
+            connection.execute("PRAGMA mmap_size=268435456")
+        except Exception:
+            connection.close()
+            raise
+        with self._reader_lock:
+            self._local.reader = _ThreadReader(connection)
+            self._readers.add(self._local.reader)
+        return connection
+
+    def close(self) -> None:
+        """Release all readers after searches finish. Later reads can reopen them."""
+        with self._reader_lock:
+            for reader in self._readers:
+                reader.close()
+            self._readers.clear()
+            self._local = threading.local()
+
+    def _connection(self) -> sqlite3.Connection:
+        self._require_initialized()
         connection = sqlite3.connect(self.path, timeout=self.busy_timeout_ms / 1_000)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
@@ -1262,8 +1313,8 @@ class ArtifactRepository:
             or keyframe_ordinal < 1
         ):
             raise ValueError("keyframe_ordinal must be a positive integer")
-        with closing(self._connection()) as connection:
-            row = connection.execute(
+        with closing(self.read_connection().cursor()) as cursor:
+            row = cursor.execute(
                 """SELECT * FROM canonical_ordinal_frames
                 WHERE batch_id = ? AND video_id = ? AND keyframe_ordinal = ?""",
                 (batch_id, video_id, keyframe_ordinal),
@@ -1418,8 +1469,8 @@ class ArtifactRepository:
         _require_nonempty(batch_id, "batch_id")
         _require_nonempty(video_id, "video_id")
         _require_nonnegative_int(source_frame_idx, "source_frame_idx")
-        with closing(self._connection()) as connection:
-            row = connection.execute(
+        with closing(self.read_connection().cursor()) as cursor:
+            row = cursor.execute(
                 """
                 SELECT * FROM canonical_frames
                 WHERE batch_id = ? AND video_id = ? AND source_frame_idx = ?
@@ -1432,6 +1483,8 @@ class ArtifactRepository:
         self,
         batch_id: str,
         identities: Sequence[tuple[str, int]],
+        *,
+        index_ready_only: bool = False,
     ) -> dict[tuple[str, int], FrameRecord]:
         """Resolve a bounded candidate head in one read-only SQLite query."""
 
@@ -1454,15 +1507,18 @@ class ArtifactRepository:
         for video_id, source_frame_idx in unique:
             parameters.extend((video_id, source_frame_idx))
         parameters.append(batch_id)
-        with closing(self._connection()) as connection:
-            rows = connection.execute(
+        # Keep the bounded key list outside the SQLite lookup loop. With a
+        # plain JOIN the planner can scan the entire batch for ready frames.
+        with closing(self.read_connection().cursor()) as cursor:
+            rows = cursor.execute(
                 f"""
                 WITH requested(video_id, source_frame_idx) AS (VALUES {values})
-                SELECT frame.* FROM canonical_frames AS frame
-                JOIN requested
+                SELECT frame.* FROM requested
+                CROSS JOIN canonical_frames AS frame
                   ON requested.video_id = frame.video_id
                  AND requested.source_frame_idx = frame.source_frame_idx
                 WHERE frame.batch_id = ?
+                {"AND frame.index_ready = 1" if index_ready_only else ""}
                 """,
                 tuple(parameters),
             ).fetchall()
@@ -1672,20 +1728,73 @@ class ArtifactRepository:
     def nearest_frame(self, batch_id: str, video_id: str, timestamp_ms: int) -> FrameRecord | None:
         """Return the nearest frame in one video, preferring the earlier frame on ties."""
 
+        return self.nearest_frames(batch_id, [(video_id, timestamp_ms)]).get((video_id, timestamp_ms))
+
+    def nearest_frames(
+        self, batch_id: str, anchors: Sequence[tuple[str, int]]
+    ) -> dict[tuple[str, int], FrameRecord]:
+        """Resolve up to 100 segment midpoints, breaking ties by timestamp then source."""
         _require_nonempty(batch_id, "batch_id")
-        _require_nonempty(video_id, "video_id")
-        _require_nonnegative_int(timestamp_ms, "timestamp_ms")
-        with closing(self._connection()) as connection:
-            row = connection.execute(
-                """
-                SELECT * FROM canonical_frames
-                WHERE batch_id = ? AND video_id = ?
-                ORDER BY ABS(timestamp_ms - ?), timestamp_ms, source_frame_idx
-                LIMIT 1
+        unique: dict[tuple[str, int], None] = {}
+        for video_id, timestamp_ms in anchors:
+            _require_nonempty(video_id, "video_id")
+            _require_nonnegative_int(timestamp_ms, "timestamp_ms")
+            unique[video_id, timestamp_ms] = None
+            if len(unique) > 100:
+                raise ValueError("nearest_frames accepts at most 100 distinct anchors")
+        if not unique:
+            return {}
+        if len(unique) == 1:
+            # Avoid bundled query setup for scalar calls, including ingest.
+            key = next(iter(unique))
+            with closing(self.read_connection().cursor()) as cursor:
+                row = cursor.execute(
+                    """
+                    SELECT * FROM canonical_frames WHERE batch_id = ? AND video_id = ?
+                    ORDER BY ABS(timestamp_ms - ?), timestamp_ms, source_frame_idx LIMIT 1
+                    """,
+                    (batch_id, *key),
+                ).fetchone()
+            return {} if row is None else {key: self._frame_from_row(row)}
+
+        # Seek both sides in idx_canonical_frames_timestamp. A descending seek
+        # alone would prefer the *last* source frame when a timestamp repeats.
+        values = ",".join("(?, ?)" for _ in unique)
+        parameters = [value for key in unique for value in key]
+        # Evaluate the two bounds once even though the CASE references each repeatedly.
+        materialized = "MATERIALIZED" if sqlite3.sqlite_version_info >= (3, 35) else ""
+        with closing(self.read_connection().cursor()) as cursor:
+            rows = cursor.execute(
+                f"""
+                WITH requested(video, anchor) AS (VALUES {values}),
+                bounds AS {materialized} (
+                    SELECT video, anchor,
+                        (SELECT timestamp_ms FROM canonical_frames
+                         WHERE batch_id = ? AND video_id = requested.video
+                           AND timestamp_ms <= requested.anchor
+                         ORDER BY timestamp_ms DESC LIMIT 1) AS earlier,
+                        (SELECT timestamp_ms FROM canonical_frames
+                         WHERE batch_id = ? AND video_id = requested.video
+                           AND timestamp_ms >= requested.anchor
+                         ORDER BY timestamp_ms LIMIT 1) AS later
+                    FROM requested
+                )
+                SELECT bounds.anchor AS requested_ms, frame.*
+                FROM bounds JOIN canonical_frames AS frame ON frame.rowid = (
+                    SELECT rowid FROM canonical_frames
+                    WHERE batch_id = ? AND video_id = bounds.video
+                      AND timestamp_ms = CASE
+                        WHEN later IS NULL OR anchor - earlier <= later - anchor THEN earlier
+                        ELSE later END
+                    ORDER BY source_frame_idx LIMIT 1
+                )
                 """,
-                (batch_id, video_id, timestamp_ms),
-            ).fetchone()
-        return None if row is None else self._frame_from_row(row)
+                (*parameters, batch_id, batch_id, batch_id),
+            ).fetchall()
+        found = {
+            (row["video_id"], row["requested_ms"]): self._frame_from_row(row) for row in rows
+        }
+        return {key: found[key] for key in unique if key in found}
 
     def has_refinable_frames(self, batch_id: str) -> bool:
         """Return whether a batch has at least one exact raw-video anchor."""
@@ -1697,6 +1806,7 @@ class ArtifactRepository:
                 SELECT 1 FROM canonical_frames
                 WHERE batch_id = ?
                     AND video_uri <> ''
+                    AND video_uri NOT LIKE 'reference://%'
                     AND pts IS NOT NULL
                     AND time_base IS NOT NULL
                     AND sampling_reasons_json NOT LIKE '%"estimated_pts"%'

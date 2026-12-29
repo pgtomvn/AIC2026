@@ -110,6 +110,46 @@ def test_query_modes_gate_asr_and_expose_isolated_baselines() -> None:
     assert pipeline.last_channel_statuses["asr"]["reason_code"] == "visual_only_mode"
 
 
+def test_v3c_speech_tries_english_only_after_original_misses() -> None:
+    english = "a woman says hello"
+
+    class Speech(_Store):
+        original_match = False
+
+        def search(self, query, *, top_k, filters=None, locales=None):
+            rows = super().search(query, top_k=top_k, filters=filters)
+            if query == english:
+                assert filters == "batch_id = 'vbs-v3c'"
+                assert locales == ("eng",)
+                rows[0]["payload"].update(batch_id="vbs-v3c", text_nfc="hello")
+                return rows
+            return rows if self.original_match else []
+
+    speech = Speech(kind="asr")
+    pipeline = TextualKISPipeline(
+        dense_channels=(), lexical_channels=(LexicalChannel("asr", speech),), temporal_windows_ms=()
+    )
+
+    def run(batch="vbs-v3c", query="một phụ nữ nói xin chào"):
+        speech.calls.clear()
+        return pipeline.collect_channel_rankings(QueryRequest(
+            "test", query, mode="asr_only", query_language="vi",
+            english_text_override=english, batch_filters=(batch,),
+        ))
+
+    assert run()[0].results
+    assert speech.calls[-1] == english
+    assert pipeline.last_query_processing["asr_gate"]["query_text_source"] == "vi_then_en"
+    assert pipeline.last_channel_statuses["asr"]["translation_applied"]
+    run("aic25-b1-reference")
+    assert english not in speech.calls
+    run(query='một phụ nữ nói "xin chào"')
+    assert english not in speech.calls
+    speech.original_match = True
+    run()
+    assert english not in speech.calls
+
+
 def test_temporal_asr_bonus_is_bounded_and_never_penalizes_silence() -> None:
     pipeline, _, _ = _pipeline()
     candidates = [

@@ -386,6 +386,9 @@ def test_cross_pipeline_concurrent_expansion_merges_with_sqlite_cas(tmp_path: Pa
         )
 
     assert reasoner.calls == 2
+    # The lease owner reports "miss" and a waiter "hit" for the same answer.
+    labels = [row["evidence"].pop("cache_status") for rows in results for row in rows]
+    assert set(labels) <= {"hit", "miss"}
     assert results[0] == results[1]
     snapshot = first_store.get_snapshot("cross-process-search")
     assert snapshot["reasoned_count"] == 2

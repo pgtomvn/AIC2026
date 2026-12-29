@@ -27,7 +27,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Batch identity used for native visual and semantic-text collections",
     )
     args = parser.parse_args(argv)
-    pipeline = build_pipeline(load_config())
+    config = load_config()
+    config["runtime"]["default_batch_id"] = args.batch_id
+    pipeline = build_pipeline(config)
     initialized: dict[str, str] = {}
     for channel in pipeline.dense_channels:
         store = (

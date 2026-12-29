@@ -8,6 +8,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -20,8 +21,10 @@ from src.query.query_decomposer import (
     ObjectInstance,
 )
 from src.query.translator import QueryProcessing
+from src.retrieval.batch_scope import VBS_BATCHES
 from src.retrieval.fusion import canonical_key
-from src.retrieval.qa_media import ImageResolver
+from src.retrieval.hsv_index import CENTER_BOX, HSV_VERSION, HSVIndex, fresh_resolver
+from src.retrieval.qa_media import CanonicalImageResolver, ImageResolver
 from src.retrieval.spatial_graph import (
     SpatialGraphMatch,
     SpatialOntologyConfig,
@@ -40,7 +43,13 @@ from src.retrieval.spatial_rerank import (
     spatial_constraint_score,
 )
 
-_COLORS = ("red", "blue", "yellow", "green", "black", "white", "pink", "purple")
+_Box = tuple[float, float, float, float] | None
+_Job = tuple[FrameRecord, _Box]
+_Descriptors = dict[_Box, tuple[dict[str, float], bool]]
+
+
+class _ColorWaitError(Exception):
+    """A query could not obtain the complete set of descriptors in time."""
 
 
 class HSVColorVerifier:
@@ -52,10 +61,12 @@ class HSVColorVerifier:
         *,
         max_entries: int = 512,
         max_cache_bytes: int = 16 * 1024 * 1024,
+        index: HSVIndex | None = None,
     ) -> None:
         if min(max_entries, max_cache_bytes) < 1:
             raise ValueError("color cache bounds must be positive")
         self.resolver = resolver
+        self.index = index
         self.max_entries = int(max_entries)
         self.max_cache_bytes = int(max_cache_bytes)
         self._guard = threading.RLock()
@@ -64,18 +75,162 @@ class HSVColorVerifier:
         self._cache_hits = 0
         self._cache_misses = 0
         self._request = threading.local()
+        self._pool: ThreadPoolExecutor | None = None
+        self._loading: dict[_Job, Future[_Descriptors]] = {}
 
     def begin_request(self) -> None:
         """At most eight decoded frames, shared by ROIs within this thread's request."""
-        self._request.images = {}
+        self._request.images = OrderedDict()
+        self._request.resolve_ms = 0.0
+        self._request.pairs = None
+        self._request.revisions = {}
+        self._request.index_stats = {}
+        self._request.fallback_resolver = None
+        self._request.deadline = None
+        self._request.jobs = {}
+        self._request.busy = False
+
+    def close(self, *, wait: bool = False) -> None:
+        """Cancel queued reads. A running filesystem read cannot be interrupted."""
+        with self._guard:
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=wait, cancel_futures=True)
+
+    @staticmethod
+    def _revision(frame: FrameRecord) -> str:
+        return (
+            f"{frame.source_sha256}:{frame.extractor_version}:"
+            f"{frame.batch_id}:{frame.video_id}:{frame.source_frame_idx}:{frame.image_uri}"
+        )
+
+    def _cache_key(self, revision: str, box: _Box) -> str:
+        box_key = "full" if box is None else repr(box)
+        return hashlib.sha256(f"{self.fingerprint}:{revision}:{box_key}".encode()).hexdigest()
+
+    def _load(self, frame: FrameRecord, box: _Box) -> _Descriptors:
+        # Worker-local decoded pixels never cross request threads. Only the bounded
+        # descriptor cache is shared. A full-frame fallback also needs its center.
+        self.begin_request()
+        boxes = (None, CENTER_BOX) if box is None else (box,)
+        return {region: self.ratios(frame, box=region) for region in boxes}
+
+    def _schedule(self, job: _Job) -> Future[_Descriptors] | None:
+        with self._guard:
+            existing = self._loading.get(job)
+            if existing is not None:
+                if not existing.done():
+                    return existing
+                # A retry can reach us before the failed read's callback.
+                del self._loading[job]
+            if len(self._loading) >= self._request.capacity:
+                return None
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(
+                    max_workers=self._request.workers, thread_name_prefix="kis-color"
+                )
+            future = self._pool.submit(self._load, *job)
+            self._loading[job] = future
+
+            def release(done: Future[_Descriptors]) -> None:
+                with self._guard:
+                    if self._loading.get(job) is done:
+                        del self._loading[job]
+
+            future.add_done_callback(release)
+            return future
+
+    def prepare_local(
+        self, frames: Sequence[FrameRecord], *, deadline: float, workers: int, capacity: int
+    ) -> None:
+        """Start known full-frame reads. Localized ROIs use the same limit on demand."""
+        if self.index is not None or not isinstance(self.resolver, CanonicalImageResolver):
+            return
+        self._request.deadline = deadline
+        self._request.workers = workers
+        self._request.capacity = capacity
+        for frame in frames:
+            if time.perf_counter() > deadline:
+                break
+            revision = self._revision(frame)
+            keys = (self._cache_key(revision, None), self._cache_key(revision, CENTER_BOX))
+            with self._guard:
+                if all(k in self._cache for k in keys):
+                    continue
+            job = (frame, None)
+            future = self._schedule(job)
+            if future is not None:
+                self._request.jobs[job] = future
+
+    def _wait(self, frame: FrameRecord, box: _Box) -> tuple[dict[str, float], bool]:
+        job = (frame, None if box == CENTER_BOX else box)
+        future = self._request.jobs.get(job)
+        if future is None:
+            future = self._schedule(job)
+            if future is None:
+                self._request.busy = True
+                raise _ColorWaitError
+            self._request.jobs[job] = future
+        start = time.perf_counter()
+        try:
+            # On Windows, condition waits can round up by ~15 ms. Python 3.11
+            # sleep uses a high-resolution timer. Leave time for wake-up,
+            # merging scores and the final deadline check. When several images
+            # remain, a single worker scheduling delay can cost another 5 ms.
+            reserve = min(0.002, max(0, self._request.deadline - start) * 0.1)
+            while not future.done():
+                remaining = self._request.deadline - time.perf_counter()
+                if remaining <= reserve or (
+                    remaining <= 0.005
+                    and any(
+                        other is not future and not other.done()
+                        for other in self._request.jobs.values()
+                    )
+                ):
+                    raise _ColorWaitError
+                time.sleep(min(remaining - reserve, 0.0005))
+            return future.result()[box]
+        finally:
+            self._request.resolve_ms += (time.perf_counter() - start) * 1_000
+
+    @property
+    def busy(self) -> bool:
+        return getattr(self._request, "busy", False)
+
+    @property
+    def index_stats(self) -> dict[str, int]:
+        """Request-local frame counts, separate from the shared ROI cache."""
+        return dict(getattr(self._request, "index_stats", {}))
+
+    def prefetch(self, frames: Sequence[FrameRecord], *, deadline: float) -> None:
+        """Read eligible fallback colors once, within the normal verification budget."""
+        if self.index is None or not isinstance(self.resolver, CanonicalImageResolver):
+            return
+        requested = {
+            (f.batch_id, f.video_id, f.source_frame_idx): f
+            for f in frames if f.batch_id in VBS_BATCHES
+        }
+        hits = self.index.lookup(tuple(requested.values()), self.resolver, deadline=deadline)
+        self._request.pairs = {requested[key]: pair for key, pair in hits.items()}
+        self._request.index_stats = {
+            "index_hits": len(hits),
+            "index_misses": len(requested) - len(hits),
+        }
+
+    @property
+    def request_resolve_ms(self) -> float:
+        """Time spent resolving images or waiting on their background descriptors."""
+        return getattr(self._request, "resolve_ms", 0.0)
 
     @property
     def fingerprint(self) -> str:
         resolver_value = str(getattr(self.resolver, "fingerprint", type(self.resolver).__name__))
         payload = (
-            f"hsv-color-v3-batch-roi:{resolver_value}:{self.max_entries}:"
+            f"{HSV_VERSION}:{resolver_value}:{self.max_entries}:"
             f"{self.max_cache_bytes}"
         )
+        if self.index is not None:
+            payload += f":{self.index.fingerprint}:{self.index.path}:{self.index.max_bytes}"
         return hashlib.sha256(payload.encode()).hexdigest()
 
     @property
@@ -86,31 +241,30 @@ class HSVColorVerifier:
                 "cache_bytes": self._cache_bytes,
                 "cache_hits": self._cache_hits,
                 "cache_misses": self._cache_misses,
+                **self.index_stats,
             }
 
     @staticmethod
-    def _mask(hsv: np.ndarray, color: str) -> np.ndarray:
-        hue = hsv[..., 0]
-        saturation = hsv[..., 1]
-        value = hsv[..., 2]
+    def _descriptor(hsv: np.ndarray) -> dict[str, float]:
+        """Count all eight colors using shared, contiguous HSV planes."""
+        if hsv.size == 0:
+            raise ValueError("empty color region")
+        hue, saturation, value = np.ascontiguousarray(hsv.transpose(2, 0, 1))
         saturated = (saturation >= 70) & (value >= 45)
-        if color == "red":
-            return saturated & ((hue <= 12) | (hue >= 244))
-        if color == "yellow":
-            return saturated & (hue >= 24) & (hue <= 48)
-        if color == "green":
-            return saturated & (hue >= 50) & (hue <= 112)
-        if color == "blue":
-            return saturated & (hue >= 125) & (hue <= 180)
-        if color == "purple":
-            return saturated & (hue >= 181) & (hue <= 220)
-        if color == "pink":
-            return (saturation >= 45) & (value >= 90) & (hue >= 221) & (hue <= 243)
-        if color == "black":
-            return value <= 55
-        if color == "white":
-            return (value >= 205) & (saturation <= 50)
-        raise ValueError("unsupported color constraint")
+
+        def ratio(mask: np.ndarray) -> float:
+            return float(np.count_nonzero(mask) / hue.size)
+
+        return {
+            "red": ratio(saturated & ((hue <= 12) | (hue >= 244))),
+            "blue": ratio(saturated & (hue >= 125) & (hue <= 180)),
+            "yellow": ratio(saturated & (hue >= 24) & (hue <= 48)),
+            "green": ratio(saturated & (hue >= 50) & (hue <= 112)),
+            "black": ratio(value <= 55),
+            "white": ratio((value >= 205) & (saturation <= 50)),
+            "pink": ratio((saturation >= 45) & (value >= 90) & (hue >= 221) & (hue <= 243)),
+            "purple": ratio(saturated & (hue >= 181) & (hue <= 220)),
+        }
 
     @staticmethod
     def _crop(
@@ -133,38 +287,76 @@ class HSVColorVerifier:
         *,
         box: tuple[float, float, float, float] | None,
     ) -> tuple[dict[str, float], bool]:
-        box_key = "full" if box is None else ",".join(f"{value:.5f}" for value in box)
-        frame_revision = (
-            f"{frame.source_sha256}:{frame.extractor_version}:"
-            f"{frame.batch_id}:{frame.video_id}:{frame.source_frame_idx}:{frame.image_uri}"
+        frame_revision = self._revision(frame)
+        indexed = (
+            self.index is not None
+            and isinstance(self.resolver, CanonicalImageResolver)
+            and frame.batch_id in VBS_BATCHES
+            and "://" not in frame.image_uri
         )
-        key = hashlib.sha256(
-            f"{self.fingerprint}:{frame_revision}:{box_key}".encode()
-        ).hexdigest()
+        if indexed:
+            if box is None or box == CENTER_BOX:
+                pairs = getattr(self._request, "pairs", None)
+                if pairs is None:
+                    pair = self.index.lookup((frame,), self.resolver).get(
+                        (frame.batch_id, frame.video_id, frame.source_frame_idx)
+                    )
+                else:
+                    pair = pairs.get(frame)
+                if pair is not None:
+                    return dict(pair.full if box is None else pair.center), True
+            # Misses and arbitrary ROIs must not see an older descriptor or
+            # decoded image from the same URI after a file replacement.
+            revisions = getattr(self._request, "revisions", {})
+            if frame not in revisions:
+                revisions[frame] = self.index.revision(frame, self.resolver)
+            frame_revision = revisions[frame].hex()
+        key = self._cache_key(frame_revision, box)
+        timed = (
+            getattr(self._request, "deadline", None) is not None
+            and frame.batch_id in VBS_BATCHES and "://" not in frame.image_uri
+        )
         with self._guard:
             cached = self._cache.pop(key, None)
             if cached is not None:
                 self._cache[key] = cached
                 self._cache_hits += 1
                 return dict(cached[0]), True
-            self._cache_misses += 1
+            if not timed:
+                self._cache_misses += 1
+        if timed:
+            return self._wait(frame, box)
 
         images = getattr(self._request, "images", None)
-        rgb = images.get(frame_revision) if images is not None else None
-        if rgb is None:
-            resolved = self.resolver.resolve(frame)
+        image = images.pop(frame_revision, None) if images is not None else None
+        if image is None:
+            started = time.perf_counter()
+            try:
+                resolver = self.resolver
+                if indexed:
+                    resolver = getattr(self._request, "fallback_resolver", None)
+                    if resolver is None:
+                        resolver = fresh_resolver(self.resolver)
+                        if images is not None:
+                            self._request.fallback_resolver = resolver
+                resolved = resolver.resolve(frame)
+            finally:
+                if images is not None:
+                    self._request.resolve_ms += (time.perf_counter() - started) * 1_000
             with Image.open(io.BytesIO(resolved.data)) as source:
-                rgb = source.convert("RGB")
-            if images is not None and len(images) < 8 and rgb.width * rgb.height <= 1024 * 1024:
-                images[frame_revision] = rgb
-        hsv = np.asarray(self._crop(rgb, box).convert("HSV"), dtype=np.uint8)
-        if hsv.size == 0:
-            raise ValueError("empty color region")
-        denominator = hsv.shape[0] * hsv.shape[1]
-        descriptor = {
-            color: float(np.count_nonzero(self._mask(hsv, color)) / denominator)
-            for color in _COLORS
-        }
+                image = source.convert("RGB")
+        # A full-frame fallback is followed by a center crop. HSV conversion
+        # is pixelwise, so the crop can reuse the same converted pixels.
+        if box is None and image.mode != "HSV":
+            image = image.convert("HSV")
+        if images is not None and image.width * image.height <= 1024 * 1024:
+            if len(images) >= 8:
+                images.popitem(last=False)
+            images[frame_revision] = image
+        region = self._crop(image, box)
+        if region.mode != "HSV":
+            region = region.convert("HSV")
+        descriptor = self._descriptor(np.asarray(region, dtype=np.uint8))
         size = 512
         with self._guard:
             prior = self._cache.pop(key, None)
@@ -262,13 +454,13 @@ class AdvancedKISReranker:
     def fingerprint(self) -> str:
         return hashlib.sha256(
             (
-                f"advanced-kis-v6-configured-budget:{self.object_archive.fingerprint}:"
+                f"advanced-kis-v7-bounded-color:{self.object_archive.fingerprint}:"
                 f"{self.color_verifier.fingerprint}:{self.spatial_depth}:{self.color_depth}:"
                 f"{self.spatial_beta}:{self.color_absent_multiplier}:{self.relation_beta}:"
                 f"{self.strict_color_threshold}:{self.strict_color_beta}:"
                 f"{self.strict_mismatch_multiplier}:{self.negation_confidence_threshold}:"
                 f"{self.negation_multiplier}:{self.spatial_ontology!r}:"
-                f"{self.verification_budget_ms}"
+                f"{self.verification_budget_ms}:{self.color_workers}"
             ).encode()
         ).hexdigest()
 
@@ -311,6 +503,30 @@ class AdvancedKISReranker:
             if labels_compatible(constraint.subject, value.label)
         ]
         return max(matching, key=lambda value: value.confidence).box if matching else None
+
+    def _needs_fallback(
+        self,
+        colors: Sequence[ColorConstraint],
+        instances: Mapping[str, ObjectInstance],
+        evidence: ObjectEvidence,
+        graph_match: SpatialGraphMatch | None,
+    ) -> bool:
+        """An unrelated detection alone cannot localize the requested subject."""
+        if not evidence.detections:
+            return True
+        for constraint in colors:
+            instance = instances.get(constraint.node_id or "")
+            if instance is None:
+                if self._best_box(constraint, evidence, graph_match) is None:
+                    return True
+            elif not any(
+                labels_positive_compatible(instance.canonical_label, detection.label)
+                for detection in evidence.detections
+            ):
+                return True
+        # Potentially matched detections still require the normal assignment
+        # and exact ROI verification. A partial assignment can fall back later.
+        return False
 
     def _assign_instance_detections(
         self,
@@ -427,6 +643,32 @@ class AdvancedKISReranker:
             ),
         )
 
+    def _prefetch_positions(
+        self,
+        head: list[dict[str, Any]],
+        identities: Sequence[tuple[str | None, str, int]],
+        *,
+        color_requested: bool,
+    ) -> list[int]:
+        """Keep every possible source of object and color evidence."""
+        if type(self.object_archive) is not OrganizerObjectArchive:
+            # Custom providers may implement cross-batch lookups.
+            return list(range(len(head)))
+        positions = []
+        fixed = []
+        for index, item in enumerate(head):
+            if identities[index][0] == self.object_archive.batch_id:
+                positions.append(index)
+            elif color_requested:
+                fixed.append(item)
+        if fixed:
+            # Other batches cannot gain or lose points before the color pass.
+            # Even if every object-backed row falls below them, only their
+            # best color_depth rows can reach it. Use the same tie-breaker.
+            selected = {id(item) for item in self._sort(fixed)[: self.color_depth]}
+            positions.extend(i for i, item in enumerate(head) if id(item) in selected)
+        return positions
+
     @staticmethod
     def _apply_penalty(
         output: dict[str, Any],
@@ -468,6 +710,7 @@ class AdvancedKISReranker:
 
         self._state.diagnostics = {
             "state": "deadline_exceeded",
+            "verification_latency_ms": self._verification_elapsed(),
             "stage_timings_ms": dict(getattr(self._state, "stage_timings_ms", {})),
             "precision_profile": "automatic",
             "deadline_budget_ms": self.verification_budget_ms,
@@ -486,7 +729,13 @@ class AdvancedKISReranker:
                 3,
             ),
         }
+        if isinstance(self.color_verifier, HSVColorVerifier) and self.color_verifier.index_stats:
+            self._state.diagnostics["color_cache"] = self.color_verifier.index_stats
         return stage1
+
+    def _verification_elapsed(self) -> float:
+        """Report only the interval covered by the cooperative deadline."""
+        return round((time.perf_counter() - self._state.verification_started) * 1000, 3)
 
     def _verify_colors(
         self,
@@ -499,7 +748,8 @@ class AdvancedKISReranker:
         *,
         graph_match: SpatialGraphMatch | None,
         strict: bool,
-    ) -> dict[str, Any]:
+        deadline: float,
+    ) -> dict[str, Any] | None:
         output = dict(item)
         if frame is None:
             output["color_rerank_state"] = "inconclusive"
@@ -509,7 +759,7 @@ class AdvancedKISReranker:
         verified_positive_ratios: list[float] = []
         verified_mismatch = False
         forbidden_color_present = False
-        fallback_box = (2.0 / 7.0, 2.0 / 7.0, 5.0 / 7.0, 5.0 / 7.0)
+        fallback_box = CENTER_BOX
         instance_by_id = {value.instance_id: value for value in instances}
         assignments = self._assign_instance_detections(
             constraints,
@@ -528,6 +778,8 @@ class AdvancedKISReranker:
         )
 
         for constraint in constraints:
+            if time.perf_counter() > deadline:
+                return None
             if not constraint.bound:
                 states.append({"color": constraint.color, "state": "unbound"})
                 continue
@@ -558,11 +810,15 @@ class AdvancedKISReranker:
                         constraint.color,
                         box=None,
                     )
+                    if time.perf_counter() > deadline:
+                        return None
                     center_ratio, center_cache_hit = self.color_verifier.ratio(
                         frame,
                         constraint.color,
                         box=fallback_box,
                     )
+                except _ColorWaitError:
+                    return None
                 except Exception:
                     states.append(
                         {
@@ -600,6 +856,8 @@ class AdvancedKISReranker:
                     constraint.color,
                     box=box,
                 )
+            except _ColorWaitError:
+                return None
             except Exception:
                 states.append({"color": constraint.color, "state": "inconclusive"})
                 continue
@@ -644,6 +902,8 @@ class AdvancedKISReranker:
 
         if strict:
             for constraint in negations:
+                if time.perf_counter() > deadline:
+                    return None
                 if not constraint.bound or constraint.color is None:
                     continue
                 box = self._best_box(constraint, evidence, graph_match)
@@ -663,6 +923,8 @@ class AdvancedKISReranker:
                         constraint.color,
                         box=box,
                     )
+                except _ColorWaitError:
+                    return None
                 except Exception:
                     states.append(
                         {
@@ -784,13 +1046,21 @@ class AdvancedKISReranker:
         negation_elapsed_ms = 0.0
 
         prefetch_started = time.perf_counter()
+        color_requested = bool(
+            decomposition.color_constraints
+            or any(value.color is not None for value in decomposition.negation_constraints)
+        )
+        positions = self._prefetch_positions(
+            stage1[: self.spatial_depth], identities, color_requested=color_requested
+        )
         frame_snapshot: dict[tuple[str, str, int], FrameRecord | None] = {}
         evidence_snapshot: dict[tuple[str | None, str, int], ObjectEvidence] = {}
         get_frames = getattr(self.repository, "get_frames", None)
         metadata_started = time.perf_counter()
         if callable(get_frames):
             identities_by_batch: dict[str, list[tuple[str, int]]] = {}
-            for batch_id, video_id, source_frame_idx in identities[: self.spatial_depth]:
+            for position in positions:
+                batch_id, video_id, source_frame_idx = identities[position]
                 if batch_id is None:
                     continue
                 identities_by_batch.setdefault(batch_id, []).append(
@@ -805,9 +1075,9 @@ class AdvancedKISReranker:
 
         self._state.stage_timings_ms["metadata"] = (time.perf_counter()-metadata_started)*1000
         object_started = time.perf_counter()
-        for raw, (batch_id, *key) in zip(
-            stage1[: self.spatial_depth], identities[: self.spatial_depth], strict=True
-        ):
+        for position in positions:
+            raw = stage1[position]
+            batch_id, *key = identities[position]
             frame = (
                 frame_snapshot.get((batch_id, key[0], key[1]))
                 if batch_id is not None
@@ -815,8 +1085,6 @@ class AdvancedKISReranker:
             )
             if frame is None:
                 frame = self._frame(raw)
-                if frame is not None and batch_id is not None:
-                    frame_snapshot[(batch_id, key[0], key[1])] = frame
             evidence_snapshot[(batch_id, *key)] = (
                 self.object_archive.get(frame)
                 if frame is not None
@@ -830,7 +1098,8 @@ class AdvancedKISReranker:
         self._state.prefetch_latency_ms = prefetch_ms
         # perf_counter is monotonic and high-resolution on Python 3.11 Windows;
         # monotonic's ~15 ms ticks are unsuitable for this 20 ms budget.
-        deadline = time.perf_counter() + self.verification_budget_ms / 1_000
+        self._state.verification_started = time.perf_counter()
+        deadline = self._state.verification_started + self.verification_budget_ms / 1_000
         deadline_exceeded = False
 
         def fallback_if_expired(
@@ -846,6 +1115,7 @@ class AdvancedKISReranker:
                 processed_candidates=processed_candidates,
             )
 
+        unavailable = ObjectEvidence("not_applicable")
         for index, raw in enumerate(stage1[: self.spatial_depth]):
             if time.perf_counter() > deadline:
                 deadline_exceeded = True
@@ -858,20 +1128,12 @@ class AdvancedKISReranker:
                 if batch_id is not None
                 else None
             )
-            if frame is None and (batch_id, key[0], key[1]) not in frame_snapshot:
-                frame = self._frame(item)
             fallback = fallback_if_expired("frame_resolution", index)
             if fallback is not None:
                 return fallback
             scoped_key = (batch_id, *key)
             frame_by_key[scoped_key] = frame
-            evidence = evidence_snapshot.get(scoped_key)
-            if evidence is None:
-                evidence = (
-                    self.object_archive.get(frame)
-                    if frame is not None
-                    else ObjectEvidence("not_applicable")
-                )
+            evidence = evidence_snapshot.get(scoped_key, unavailable)
             if strict and evidence.state == "ready":
                 evidence = ObjectEvidence(
                     "ready",
@@ -1043,11 +1305,44 @@ class AdvancedKISReranker:
         color_started = time.perf_counter()
         head = reranked[: self.color_depth]
         tail = reranked[self.color_depth :]
-        color_requested = bool(
-            decomposition.color_constraints
-            or any(value.color is not None for value in decomposition.negation_constraints)
-        )
         if color_requested and head:
+            if isinstance(self.color_verifier, HSVColorVerifier):
+                verifier = self.color_verifier
+                frames = []
+                chromatic = [
+                    c for c in decomposition.color_constraints
+                    if c.bound and c.color not in {"black", "white"}
+                ]
+                if chromatic:
+                    instances = {v.instance_id: v for v in decomposition.object_instances}
+                    # A detection can belong to an unrelated class. The optional
+                    # index looks up the whole head. For local reads, schedule
+                    # only known fallbacks and resolve other ROIs on demand.
+                    for item in head:
+                        key = (self._batch_id(item), *canonical_key(item))
+                        frame = frame_by_key.get(key)
+                        if frame is None or frame.batch_id not in VBS_BATCHES:
+                            continue
+                        if verifier.index is not None or (
+                            "://" not in frame.image_uri
+                            and self._needs_fallback(
+                                chromatic, instances, evidence_by_key[key], graph_by_key.get(key)
+                            )
+                        ):
+                            frames.append(frame)
+                if verifier.index is None:
+                    verifier.prepare_local(
+                        frames, deadline=deadline, workers=self.color_workers,
+                        capacity=self.color_depth,
+                    )
+                    self._state.stage_timings_ms["color"] = (time.perf_counter() - color_started) * 1000
+                elif frames:
+                    verifier.prefetch(frames, deadline=deadline)
+                    elapsed = (time.perf_counter() - color_started) * 1_000
+                    self._state.stage_timings_ms.update(color_index=elapsed, color=elapsed)
+                    fallback = fallback_if_expired("color_index", len(stage1))
+                    if fallback is not None:
+                        return fallback
             verified_head: list[dict[str, Any]] = []
             for color_index, item in enumerate(head):
                 fallback = fallback_if_expired("color_start", len(stage1) + color_index)
@@ -1064,10 +1359,37 @@ class AdvancedKISReranker:
                     decomposition.negation_constraints,
                     graph_match=graph_by_key.get(key),
                     strict=strict,
+                    deadline=deadline,
                 )
+                self._state.stage_timings_ms["color"] = (
+                    self._state.stage_timings_ms.get("color", 0.0)
+                    + (time.perf_counter() - color_item_started) * 1_000
+                )
+                if isinstance(self.color_verifier, HSVColorVerifier):
+                    # This duration is included in "color", not an extra stage.
+                    self._state.stage_timings_ms["color_resolve"] = (
+                        self.color_verifier.request_resolve_ms
+                    )
+                if verified_item is None:
+                    if isinstance(self.color_verifier, HSVColorVerifier) and self.color_verifier.busy:
+                        self._state.diagnostics = {
+                            "state": "degraded",
+                            "reason_code": "color_busy",
+                            "verification_latency_ms": self._verification_elapsed(),
+                            "stage_timings_ms": dict(self._state.stage_timings_ms),
+                            "total_latency_ms": round((time.perf_counter() - started) * 1_000, 3),
+                            "prefetch_latency_ms": round(prefetch_ms, 3),
+                            "deadline_budget_ms": self.verification_budget_ms,
+                        }
+                        return stage1
+                    return self._deadline_fallback(
+                        stage1,
+                        started=started,
+                        phase="color_verification",
+                        processed_candidates=len(stage1) + color_index,
+                    )
                 rank_by_object[id(verified_item)] = rank_by_object[id(item)]
                 verified_head.append(verified_item)
-                self._state.stage_timings_ms["color"] = self._state.stage_timings_ms.get("color", 0.0) + (time.perf_counter()-color_item_started)*1000
                 fallback = fallback_if_expired(
                     "color_verification",
                     len(stage1) + color_index + 1,
@@ -1131,9 +1453,15 @@ class AdvancedKISReranker:
             "deadline_budget_ms": self.verification_budget_ms,
             "total_latency_ms": round((time.perf_counter() - started) * 1_000, 3),
             "object_cache": self.object_archive.diagnostics,
+            "metadata_candidates": len(positions),
             "object_states": sorted(object_states),
             "color_cache": self.color_verifier.diagnostics,
         }
+        # Fetching cache diagnostics can block on another request's lock.
+        fallback = fallback_if_expired("finalize", len(stage1) + len(finalized))
+        if fallback is not None:
+            return fallback
+        self._state.diagnostics["verification_latency_ms"] = self._verification_elapsed()
         return finalized
 
 

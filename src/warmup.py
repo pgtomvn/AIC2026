@@ -107,6 +107,17 @@ def safe_resource_snapshot() -> dict[str, int | None]:
 
 
 def _failure_reason(error: Exception) -> str:
+    from src.retrieval.trake_trajectory_cache import TRAKETrajectoryCacheError
+
+    if isinstance(error, TRAKETrajectoryCacheError):
+        cause = error.__cause__
+        if isinstance(cause, MemoryError):
+            return "trajectory_memory_exhausted"
+        if isinstance(cause, OSError):
+            return "trajectory_storage_unavailable"
+        if isinstance(cause, (KeyError, ValueError)):
+            return "trajectory_source_incompatible"
+        return "trajectory_cache_failed"
     if isinstance(error, OSError):
         return "warmup_io_failure"
     if isinstance(error, RuntimeError):
@@ -155,6 +166,7 @@ class WarmupService:
         self._workflow_done = {name: threading.Event() for name in _WORKFLOW_NAMES}
         self._thread: threading.Thread | None = None
         self._state = "idle"
+        self._retry_at = 0.0
         self._search_usable = False
         self._started_at: float | None = None
         self._started_monotonic: float | None = None
@@ -167,14 +179,28 @@ class WarmupService:
         self._readiness_report: Any = None
         self._resources = self._resource_snapshot()
 
-    def start(self) -> bool:
+    def can_start(self) -> bool:
+        """Only transient index failures are eligible for on-demand recovery."""
+        with self._lock:
+            return self._state in {"idle", "evicted"} or (
+                self._state == "failed"
+                and self._workflows["kis"]["reason_code"] in {
+                    "collection_optimizing", "service_unavailable"
+                }
+                and self._monotonic() >= self._retry_at
+            )
+
+    def start(
+        self, *, after_kis: threading.Event | None = None, before_trake: threading.Event | None = None
+    ) -> bool:
         """Start one daemon worker; repeated ready/running calls are no-ops."""
 
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
-            if self._state in {"ready", "degraded"}:
+            if not self.can_start():
                 return False
+            retry = self._state == "failed"
             self._state = "warming"
             self._search_usable = False
             self._started_at = self._wall_clock()
@@ -200,6 +226,7 @@ class WarmupService:
                 event.clear()
             self._thread = threading.Thread(
                 target=self._run,
+                args=(after_kis, before_trake, retry),
                 name="aic-kis-warmup",
                 daemon=True,
             )
@@ -263,6 +290,7 @@ class WarmupService:
             return {
                 "schema_version": 2,
                 "state": self._state,
+                **({"reason_code": self._workflows["kis"]["reason_code"]} if self._state == "failed" else {}),
                 "search_usable": self._search_usable,
                 "fully_ready": self._fully_ready,
                 "batch_id": self.batch_id,
@@ -563,34 +591,78 @@ class WarmupService:
                 if workflow.get("state") in terminal_workflow_states:
                     self._workflow_done[name].set()
             if finished:
+                if state == "failed":
+                    self._retry_at = self._monotonic() + 30
                 self._finished_at = self._wall_clock()
                 self._duration_ms = round((self._monotonic() - started) * 1_000, 3)
                 self._resources = self._resource_snapshot()
                 self._done.set()
 
-    def _run(self) -> None:
+    def _startup_report(self, started: float, *, retry: bool = False) -> Any:
+        """Allow a recently indexed VBS collection to finish optimizing before warm-up."""
+        report = self.readiness_service.check(self.batch_id, mode="app", **({"force": True} if retry else {}))
+        deadline = started + min(20.0, self.startup_budget_seconds)
+        for delay in (1, 2, 4, 5, 6):
+            if not any(
+                channel.name == "visual"
+                and getattr(channel, "reason_code", None) == "collection_optimizing"
+                for channel in getattr(report, "channels", ())
+            ):
+                break
+            if self._monotonic() + delay >= deadline:
+                break
+            time.sleep(delay)
+            # The normal cache TTL can outlast a small batch's optimization.
+            report = self.readiness_service.check(self.batch_id, mode="app", force=True)
+        return report
+
+    def _run(
+        self, after_kis: threading.Event | None, before_trake: threading.Event | None, retry: bool
+    ) -> None:
         started = self._monotonic()
         channels: list[dict[str, Any]] = []
         try:
-            report = self.readiness_service.check(self.batch_id, mode="app")
+            report = self._startup_report(started, retry=retry)
             with self._lock:
                 self._readiness_report = report
             readiness_by_name = {
                 str(item.name): str(item.state) for item in getattr(report, "channels", ())
             }
             contracts = self._workflow_contracts(report)
+            # An optional lexical store must not mask failure of the required visual index.
+            required = (contracts["kis"] or {}).get("required_channels", ())
+            if self.batch_id.startswith("vbs-") and "visual" in required:
+                visual = next((item for item in report.channels if item.name == "visual"), None)
+                if readiness_by_name.get("visual") not in _USABLE_CHANNEL_STATES:
+                    reason = getattr(visual, "reason_code", None) or "required_channel_unavailable"
+                    if readiness_by_name.get("visual") == "service_unavailable":
+                        reason = "service_unavailable"
+                    channels.append({
+                        "name": "visual", "state": "failed", "reason_code": reason, "duration_ms": 0.0,
+                    })
+                    workflows = self._workflow_states(contracts, readiness_by_name, channels)
+                    workflows["kis"].update(state="failed", usable=False, reason_code=reason)
+                    self._publish(channels=channels, workflows=workflows, finished=True, started=started)
+                    return
             vector_filter, lexical_filter = self.pipeline._batch_filters(
                 {"batch_filters": (self.batch_id,)}
             )
 
             adapter = getattr(self.pipeline, "query_adapter", None)
             translator = getattr(adapter, "translator", None)
+            # VBS uses the bilingual SigLIP visual channel even when the
+            # organizer's English-only CLIP channels are absent.
+            translation_ready = next((
+                str(check.state) in _USABLE_CHANNEL_STATES
+                for check in getattr(report, "checks", ()) if check.name == "query_translation"
+            ), True)
             translation_needed = any(
-                channel.name in {"organizer_clip", "accelerated_visual"}
+                (channel.name in {"organizer_clip", "accelerated_visual"}
+                 or (channel.name == "visual" and self.batch_id.startswith("vbs-")))
                 and readiness_by_name.get(channel.name) in _USABLE_CHANNEL_STATES
                 for channel in self.pipeline.dense_channels
             )
-            if translation_needed and translator is not None:
+            if translation_needed and translation_ready and translator is not None:
 
                 def warm_translation() -> None:
                     translator.warm()
@@ -614,7 +686,10 @@ class WarmupService:
                 def warm_dense(channel: Any = channel) -> None:
                     if not channel.store.is_available(vector_filter):
                         raise LookupError("channel is not provisioned")
-                    channel.encoder.encode_text(self.warm_query)
+                    if getattr(channel.encoder, "vbs_query_cuda_graph", False) is True:
+                        channel.encoder.encode_query_variants([self.warm_query])
+                    else:
+                        channel.encoder.encode_text(self.warm_query)
 
                 channels.append(self._channel_result(channel.name, warm_dense))
 
@@ -638,8 +713,10 @@ class WarmupService:
 
             advanced_reranker = getattr(self.pipeline, "advanced_reranker", None)
             object_archive = getattr(advanced_reranker, "object_archive", None)
-            if self.batch_id != "aic26-b2" and object_archive is not None and callable(
-                getattr(object_archive, "warmup", None)
+            if (
+                self.batch_id != "aic26-b2"
+                and getattr(object_archive, "batch_id", None) == self.batch_id
+                and callable(getattr(object_archive, "warmup", None))
             ):
 
                 def warm_object_evidence() -> None:
@@ -676,6 +753,8 @@ class WarmupService:
                 channels.append(self._channel_result("raw_refiner", warm_refiner))
 
             workflows = self._workflow_states(contracts, readiness_by_name, channels)
+            if after_kis is not None and contracts["qa"] is not None:
+                workflows["qa"].update(state="warming", usable=False, reason_code="waiting_for_kis")
             self._publish(
                 channels=channels,
                 workflows=workflows,
@@ -683,6 +762,16 @@ class WarmupService:
                 started=started,
             )
 
+            if after_kis is not None:
+                after_kis.wait()
+                self._publish(
+                    channels=channels,
+                    workflows=self._workflow_states(contracts, readiness_by_name, channels),
+                    finished=False,
+                    started=started,
+                )
+            if before_trake is not None:
+                before_trake.wait()
             selected_trake_channel: str | None = None
             trake_contract = contracts.get("trake") or {}
             if (self.trake_pipeline is not None

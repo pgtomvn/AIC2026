@@ -314,6 +314,9 @@ def test_fusion_rewards_agreement_and_keeps_graph_only_moments() -> None:
     hits = fuse(conventional, topics, weights=FusionWeights(), limit=10)
     assert hits[0]["video_id"] == "v2" and hits[0]["sources"] == ["conventional", "topic"]
     assert hits[0]["graph_evidence"]["text"] == "said"
+    assert hits[0]["conventional_rank"] == 2
+    assert next(h for h in hits if h["video_id"] == "v9")["conventional_rank"] is None
+    assert "conventional_rank" not in conventional[1]
     assert any(h["video_id"] == "v9" and h["sources"] == ["topic"] for h in hits)
     assert [h["rank"] for h in hits] == list(range(1, len(hits) + 1))
     # Without graph evidence the conventional order is unchanged.
@@ -331,6 +334,7 @@ def test_fusion_object_term_scales_with_satisfied_fraction() -> None:
     assert score["none"] < score["partial"] < score["full"]
     lifted = fuse(base, [], [full])
     assert lifted[0]["video_id"] == "v2" and "object_evidence" in lifted[0]
+    assert [h["conventional_rank"] for h in lifted] == [3, 1, 2]
     assert fuse(base, [], [{**base[2], "fraction": 0.0}])[2]["sources"] == ["conventional"]
 
 

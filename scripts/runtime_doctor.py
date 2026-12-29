@@ -14,6 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.ingest.ledger import JobLedger, LedgerError
+from src.ingest.vbs_state import vbs_state_config
 from src.utils.io_helpers import load_config, validate_batch_identifier
 
 
@@ -106,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.startup_only and args.live_local_vlm:
         parser.error("--startup-only cannot be combined with --live-local-vlm")
 
-    config = load_config()
+    config = vbs_state_config(load_config(), args.batch_id)
     catalog_value = config.get("data", {}).get("catalog_db")
     catalog_path = Path(str(catalog_value))
     if not catalog_path.is_absolute():

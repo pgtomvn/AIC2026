@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>V3C $video · EviBind review</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; color: #142f2b; background: #f4f6f2; font: 15px/1.4 system-ui, sans-serif }
+main, header, .bar { width: min(1120px, 94%); margin: auto }
+header, .bar, h2, figcaption { display: flex; align-items: center; gap: 12px }
+header { padding: 26px 0 20px; color: #074c3c }
+h1 { font-size: clamp(19px, 3.5vw, 26px); letter-spacing: -.04em; margin: 0 }
+header span, h2 small { margin-left: auto; font-variant-numeric: tabular-nums }
+nav { position: sticky; z-index: 2; top: 0; background: #063d35; color: white }
+.bar { padding: 12px 0; flex-wrap: wrap; justify-content: space-between }
+fieldset { margin: 0; padding: 0; border: 0; display: flex; gap: 4px }
+label { text-align: center; font-weight: 600; font-size: 14px; cursor: pointer; background: #21554d;
+        border-radius: 7px; padding: 9px 14px; position: relative; white-space: nowrap }
+input { position: absolute; opacity: 0; width: 1px; height: 1px }
+label:has(:checked) { background: #65ebbb; color: #073e34 }
+label:hover, label:has(:focus-visible) { outline: 2px solid #ffd66a; outline-offset: 1px }
+section { margin: 23px 0 30px }
+h2 { font-size: 18px; margin: 0 0 10px; letter-spacing: -.02em }
+small { color: #536b63; font-weight: 500; font-size: 13px }
+b { flex: none; white-space: nowrap; font: 600 13px ui-monospace, monospace; color: #14624e; background: #d8eee5;
+    padding: 6px; border-radius: 5px }
+.steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(298px,100%), 1fr)); gap: 14px }
+figure { margin: 0; background: white; border-radius: 12px; overflow: hidden; border: 1px solid #d5dfd9 }
+.frame { display: none; position: relative; aspect-ratio: 16 / 9; color: white;
+         background: #0c1c1b; place-items: center }
+img { position: absolute; width: 100%; height: 100%; object-fit: contain }
+time { position: absolute; bottom: 9px; left: 10px; background: #071b19ed; padding: 4px 8px;
+       border-radius: 4px; font: 600 14px ui-monospace, monospace }
+figcaption { padding: 13px; align-items: start; overflow-wrap: anywhere }
+figcaption small { display: block; padding-top: 6px }
+.f2 { display: grid }
+body:has(input:not(#match):checked) .f2 { display: none }
+body:has(#before:checked) .f0, body:has(#earlier:checked) .f1,
+body:has(#later:checked) .f3, body:has(#after:checked) .f4 { display: grid }
+p { color: #465e57; font-size: 14px }
+@media(max-width: 620px) {
+  header { padding: 16px 0; flex-wrap: wrap; gap: 8px }
+  header span { width: 100%; font-size: 13px }
+  .bar { gap: 8px; font-size: 13px }
+  fieldset { width: 100% }
+  label { flex: 1; padding: 10px 2px; font-size: 13px }
+}
+</style>
+</head>
+<body>
+<header>
+<svg aria-hidden="true" width="42" height="42" viewBox="0 0 48 48">
+<rect width="48" height="48" rx="13" fill="#064c3d"/><path fill="#ffcd4d" d="M32 12l14 6-14 5Z"/>
+<path fill="white" d="M6 41L17 19C22 5 32 5 37 15l-3 11C31 36 20 37 6 41Z"/>
+<circle cx="29.7" cy="14.6" r="2.8" fill="#06342f"/>
+<path fill="#4ff2b4" d="M3 11C14 11 26 16 32 26C22 38 7 36 3 11Z"/>
+<path fill="#073d39" d="M15 18.5L26.5 25 15 31.5Z"/>
+</svg>
+<h1>EviBind · Sequence review</h1><span>V3C $video &nbsp; / &nbsp; Steps $stages &nbsp; / &nbsp; Options $options</span>
+</header>
+<nav aria-label="Frame comparison"><div class="bar">
+<strong>Inspect all steps together</strong>
+<fieldset aria-label="Time relative to each suggested frame">
+<label><input id="before" name="offset" type="radio">−1 s</label>
+<label><input id="earlier" name="offset" type="radio">−0.5 s</label>
+<label><input id="match" name="offset" type="radio" checked>Match</label>
+<label><input id="later" name="offset" type="radio">+0.5 s</label>
+<label><input id="after" name="offset" type="radio">+1 s</label>
+</fieldset>
+</div></nav>
+<main>
+<p>Compare each sequence in order. The image shows the actual frame time. The caption keeps the suggested time. Offline review only.</p>
+$sections
+</main>
+</body>
+</html>

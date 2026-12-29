@@ -72,6 +72,15 @@ def test_busy_has_no_inference_and_timeout_does_not_open_second_flight():
         stopped.wait(timeout=1)
 
 
+def test_frame_resolution_timeout_is_reported_before_inference() -> None:
+    inspector, provider = service()
+    inspector.resolver.resolve.side_effect = TimeoutError
+    result = inspector.inspect([FrameReference("vbs-v3c", "04318", 0)], "Question")
+    assert result["reason_code"] == "local_inference_deadline"
+    assert not result["ranking_applied"]
+    provider.inspect_event.assert_not_called()
+
+
 def test_invalid_frame_never_infers_and_failure_never_retries():
     inspector, provider = service()
     inspector.repository.get_frame = lambda *a: None

@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import threading
 import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
+from stat import S_ISREG
 from typing import Iterable, Protocol
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -174,28 +176,65 @@ class CanonicalImageResolver:
             raise CanonicalImageError(f"unsupported canonical image type: {member.suffix}")
         return member
 
-    def _read_local(self, uri: str) -> bytes:
+    def _local_source(self, uri: str) -> tuple[Path, os.stat_result]:
         path = self._approved_path(uri)
-        if not path.is_file() or path.suffix.casefold() not in _ALLOWED_SUFFIXES:
-            raise CanonicalImageError(f"canonical image is missing or unsupported: {path}")
-        size = path.stat().st_size
-        if size < 1 or size > self.max_input_bytes:
-            raise CanonicalImageTooLargeError(
-                f"canonical image size {size} exceeds configured bounds"
-            )
+        try:
+            info = path.stat()
+        except OSError as exc:
+            raise CanonicalImageError("canonical image is missing or unsupported") from exc
+        if not S_ISREG(info.st_mode) or path.suffix.casefold() not in _ALLOWED_SUFFIXES:
+            raise CanonicalImageError("canonical image is missing or unsupported")
+        if not 1 <= info.st_size <= self.max_input_bytes:
+            raise CanonicalImageTooLargeError("canonical image exceeds configured bounds")
+        return path, info
+
+    def _read_local(self, uri: str) -> bytes:
+        return self._read_approved_local(*self._local_source(uri))
+
+    def _read_approved_local(self, path: Path, source: os.stat_result) -> bytes:
         with path.open("rb") as handle:
-            data = handle.read(self.max_input_bytes + 1)
-        if len(data) != size:
+            # A source can be replaced between probing and the cache miss.
+            # Bind the bytes to the same file and revision as the cache key.
+            current = os.fstat(handle.fileno())
+            if (
+                not os.path.samestat(source, current)
+                or current.st_size != source.st_size
+                or current.st_mtime_ns != source.st_mtime_ns
+            ):
+                raise CanonicalImageError("canonical image changed before it was read")
+            data = handle.read(source.st_size + 1)
+        if len(data) != source.st_size:
             raise CanonicalImageError("canonical image changed while it was being read")
         return data
+
+    def _archive_path(self, value: str) -> Path:
+        """Allow a missing project keyframe ZIP to use one explicitly named copy."""
+        original = self._approved_path(value)
+        if original.suffix.casefold() != ".zip":
+            raise CanonicalImageError("invalid canonical ZIP extension")
+        if original.is_file():
+            return original
+        # Only individual ZIPs named in AIC_MEDIA_ROOTS opt into relocation.
+        # Never search directories, remap nested paths or override existing data.
+        if (
+            original.parent == self.allowed_roots[0]
+            and not original.exists()
+            and re.fullmatch(r"Keyframes_[LMNS]\d+(?:_[a-z]|-N\d+)?\.zip", original.name, re.I)
+        ):
+            copies = {
+                p for p in self.allowed_roots[1:] if p.name == original.name
+            }
+            if len(copies) == 1:
+                copy = next(iter(copies))
+                if copy.is_file() and copy.resolve() == copy:
+                    return copy
+        raise CanonicalImageError(f"canonical ZIP is missing: {original}")
 
     def _zip_parts(self, uri: str) -> tuple[Path, str]:
         archive_value, separator, member_value = uri[len("zip://") :].partition("!/")
         if not separator or not archive_value or not member_value:
             raise CanonicalImageError("invalid canonical zip URI")
-        archive_path = self._approved_path(archive_value)
-        if not archive_path.is_file() or archive_path.suffix.casefold() != ".zip":
-            raise CanonicalImageError(f"canonical ZIP is missing: {archive_path}")
+        archive_path = self._archive_path(archive_value)
         self._member(member_value)
         return archive_path, member_value
 
@@ -341,12 +380,7 @@ class CanonicalImageResolver:
                 if active_archive_value != archive_value:
                     if active_archive is not None:
                         active_archive.close()
-                    archive_path = self._approved_path(archive_value)
-                    if (
-                        not archive_path.is_file()
-                        or archive_path.suffix.casefold() != ".zip"
-                    ):
-                        return False
+                    archive_path = self._archive_path(archive_value)
                     active_archive = zipfile.ZipFile(archive_path)
                     active_archive_value = archive_value
                     active_duplicate_members = self._duplicate_member_names(active_archive)
@@ -392,7 +426,13 @@ class CanonicalImageResolver:
 
     def probe(self, frame: FrameRecord | RefinedFrameRecord) -> CanonicalImageProbe:
         """Validate provenance and compute a cheap source revision without decoding."""
+        return self._probe(frame)
 
+    def _probe(
+        self,
+        frame: FrameRecord | RefinedFrameRecord,
+        local: tuple[Path, os.stat_result] | None = None,
+    ) -> CanonicalImageProbe:
         if not isinstance(frame, (FrameRecord, RefinedFrameRecord)):
             raise TypeError("frame must be a persisted source-frame record")
         frame = self._ordinal_image_record(frame)
@@ -409,14 +449,7 @@ class CanonicalImageResolver:
                 "mtime_ns": int(stat.st_mtime_ns),
             }
         else:
-            path = self._approved_path(frame.image_uri)
-            if not path.is_file() or path.suffix.casefold() not in _ALLOWED_SUFFIXES:
-                raise CanonicalImageError("canonical image is missing or unsupported")
-            stat = path.stat()
-            if stat.st_size < 1 or stat.st_size > self.max_input_bytes:
-                raise CanonicalImageTooLargeError(
-                    "canonical image exceeds configured bounds"
-                )
+            path, stat = local or self._local_source(frame.image_uri)
             source = {
                 "kind": "local",
                 "location": hashlib.sha256(str(path).encode()).hexdigest(),
@@ -489,7 +522,16 @@ class CanonicalImageResolver:
         """Validate, orient, resize, and encode one canonical image as JPEG."""
 
         frame = self._ordinal_image_record(frame)
-        probe_value = self.probe(frame)
+        # A local disk can be removable and slow. Retain the validated path
+        # only for this call. Preserve custom resolvers' probe and read hooks.
+        local = None
+        if (
+            type(self) is CanonicalImageResolver
+            and isinstance(frame, (FrameRecord, RefinedFrameRecord))
+            and "://" not in frame.image_uri
+        ):
+            local = self._local_source(frame.image_uri)
+        probe_value = self._probe(frame, local) if local else self.probe(frame)
         cached = self._cached_image(probe_value.cache_key)
         if cached is not None:
             return cached
@@ -500,11 +542,12 @@ class CanonicalImageResolver:
             cached = self._cached_image(probe_value.cache_key)
             if cached is not None:
                 return cached
-            raw = (
-                self._read_zip(frame.image_uri)
-                if frame.image_uri.startswith("zip://")
-                else self._read_local(frame.image_uri)
-            )
+            if local:
+                raw = self._read_approved_local(*local)
+            elif frame.image_uri.startswith("zip://"):
+                raw = self._read_zip(frame.image_uri)
+            else:
+                raw = self._read_local(frame.image_uri)
             expected_image_hash = getattr(frame, "image_sha256", None)
             raw_sha256 = hashlib.sha256(raw).hexdigest()
             if expected_image_hash is not None and raw_sha256 != expected_image_hash:

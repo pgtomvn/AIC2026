@@ -17,10 +17,11 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from inspect import Parameter, signature
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from PIL import Image, UnidentifiedImageError
 
@@ -40,6 +41,7 @@ from src.contracts import (
     TRAKECompetitionSpec,
     TRAKEQueryRequest,
 )
+from src.detail_image import DetailImageBusy, DetailImageResolver
 from src.export.bundle_builder import (
     BundleBuildError,
     build_codabench_bundle,
@@ -137,9 +139,9 @@ def _with_runtime_batches(
         return request
     if isinstance(request, TRAKEQueryRequest):
         if len(batches) > 1:
-            from src.retrieval.batch_scope import validate_scope
+            from src.retrieval.batch_scope import validate_trake_scope
 
-            validate_scope(batches)
+            validate_trake_scope(batches)
         return request.model_copy(update={"batch_filters": batches})
     return replace(request, batch_filters=batches)
 
@@ -312,7 +314,7 @@ def _require_search_usable(context: RuntimeContext, workflow: str = "kis", *,
     snapshot = scoped_snapshot(_warmup_snapshot(context) or {}, batches)
     selected = _warmup_workflow(snapshot, workflow)
     state = str(selected.get("state", snapshot.get("state", "idle")))
-    if state in {"idle", "evicted"}:
+    if state in {"idle", "evicted"} or (workflow == "kis" and state == "failed"):
         start = getattr(warmup, "start", None)
         if callable(start):
             start()
@@ -1572,13 +1574,14 @@ def _safe_query_processing(value: Any) -> dict[str, Any]:
     result: dict[str, Any] = {}
     batch_search = value.get("batch_search")
     if isinstance(batch_search, Mapping):
-        from src.retrieval.batch_scope import BATCHES
+        from src.retrieval.batch_scope import BATCHES, VBS_BATCHES
 
+        allowed_batches = (*BATCHES, *VBS_BATCHES)
         result["batch_search"] = {
             "policy": "equal_batch_rrf_v1",
-            "batches": [batch for batch in BATCHES if batch in batch_search.get("batches", ())],
+            "batches": [batch for batch in allowed_batches if batch in batch_search.get("batches", ())],
             "result_counts": {batch: count for batch, count in batch_search.get("result_counts", {}).items()
-                              if batch in BATCHES and type(count) is int and 0 <= count <= 100},
+                              if batch in allowed_batches and type(count) is int and 0 <= count <= 100},
         }
     for field in (
         "detected_language",
@@ -2558,8 +2561,10 @@ def _qa_failure_detail(search_id: str, response: dict[str, Any] | None = None) -
 def create_app(context: RuntimeContext) -> FastAPI:
     """Create an API around an injected runtime (convenient for offline tests)."""
 
+    detail_images = DetailImageResolver()
+
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(app: FastAPI):
         _release_local_vlm(context)
         warmup = getattr(context, "warmup", None)
         start = getattr(warmup, "start", None)
@@ -2568,12 +2573,20 @@ def create_app(context: RuntimeContext) -> FastAPI:
         try:
             yield
         finally:
+            detail_images.close()
+            app.state.graph_service.close()
+            close_repository = getattr(getattr(context, "artifact_repository", None), "close", None)
+            if callable(close_repository):
+                close_repository()
             advanced = getattr(context.pipeline, "advanced_reranker", None)
             archive = getattr(advanced, "object_archive", None)
             close_archive = getattr(archive, "close", None)
             if callable(close_archive):
                 close_archive()
             verifier = getattr(advanced, "color_verifier", None)
+            close_verifier = getattr(verifier, "close", None)
+            if callable(close_verifier):
+                close_verifier()
             resolver = getattr(verifier, "resolver", None)
             close_resolver = getattr(resolver, "close", None)
             if callable(close_resolver):
@@ -2583,6 +2596,11 @@ def create_app(context: RuntimeContext) -> FastAPI:
         title="AIC 2026 Multimodal Retrieval",
         version="2.0.0",
         lifespan=lifespan,
+    )
+    # Loopback binding does not stop a web page whose domain is repointed at 127.0.0.1.
+    # "testserver" is the in-process test client and not a public domain.
+    app.add_middleware(
+        TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"]
     )
     app.state.runtime = context
     from src.retrieval.event_inspection import EventInspector
@@ -3426,43 +3444,39 @@ def create_app(context: RuntimeContext) -> FastAPI:
         except (TypeError, ValueError):
             raise HTTPException(status_code=422, detail="invalid_ordinal_evidence") from None
 
-    @app.get("/v1/keyframes/{batch_id}/{video_id}/{keyframe_ordinal}/image")
-    def ordinal_image(batch_id: str, video_id: str, keyframe_ordinal: int) -> Response:
+    def _image_response(
+        batch_id: str, video_id: str, coordinate: int, *, ordinal: bool, rendition: str | None
+    ) -> Response:
         from src.ingest.b02_presentation import ordinal_thumbnail_url
 
         repository = context.artifact_repository
         resolver = getattr(context, "qa_image_resolver", None)
         if repository is None or resolver is None:
             raise HTTPException(status_code=503, detail="canonical image service is unavailable")
+        identity = (batch_id, video_id, coordinate)
         try:
-            ordinal_thumbnail_url(batch_id, video_id, keyframe_ordinal)
-            frame = repository.get_ordinal_frame(batch_id, video_id, keyframe_ordinal)
+            if rendition is not None and (
+                rendition != "detail"
+                or ordinal != (batch_id == "aic26-b2")
+                or _runtime_batch_filters(context, (batch_id,)) != (batch_id,)
+            ):
+                raise ValueError("invalid detail image scope")
+            if ordinal:
+                ordinal_thumbnail_url(*identity)
+                frame = repository.get_ordinal_frame(*identity)
+            else:
+                getter = getattr(repository, "get_source_frame", None)
+                if not callable(getter):
+                    getter = repository.get_frame
+                frame = getter(*identity)
             if frame is None:
-                raise HTTPException(status_code=404, detail="canonical keyframe not found")
-            image = resolver.resolve(frame)
-            return Response(content=image.data, media_type=image.mime_type, headers={
-                "Cache-Control": "private, max-age=3600",
-                "ETag": f'"{image.content_sha256}"', "X-Content-Type-Options": "nosniff",
-            })
-        except HTTPException:
-            raise
-        except Exception:
-            raise HTTPException(status_code=422, detail="canonical keyframe image unavailable") from None
-
-    @app.get("/v1/frames/{batch_id}/{video_id}/{source_frame_idx}/image")
-    def frame_image(batch_id: str, video_id: str, source_frame_idx: int) -> Response:
-        repository = context.artifact_repository
-        resolver = getattr(context, "qa_image_resolver", None)
-        if repository is None or resolver is None:
-            raise HTTPException(status_code=503, detail="canonical image service is unavailable")
-        try:
-            getter = getattr(repository, "get_source_frame", None)
-            if not callable(getter):
-                getter = repository.get_frame
-            frame = getter(batch_id, video_id, source_frame_idx)
-            if frame is None:
-                raise HTTPException(status_code=404, detail="frame not found")
-            image = resolver.resolve(frame)
+                detail = "canonical keyframe not found" if ordinal else "frame not found"
+                raise HTTPException(status_code=404, detail=detail)
+            image = (
+                detail_images.resolve(resolver, frame, identity)
+                if rendition == "detail"
+                else resolver.resolve(frame)
+            )
             return Response(
                 content=image.data,
                 media_type=image.mime_type,
@@ -3474,10 +3488,37 @@ def create_app(context: RuntimeContext) -> FastAPI:
             )
         except HTTPException:
             raise
+        except DetailImageBusy:
+            raise HTTPException(status_code=429, detail="detail image service is busy") from None
         except Exception:
-            raise HTTPException(
-                status_code=422, detail="canonical frame image is unavailable or invalid"
-            ) from None
+            detail = (
+                "canonical keyframe image unavailable"
+                if ordinal
+                else "canonical frame image is unavailable or invalid"
+            )
+            raise HTTPException(status_code=422, detail=detail) from None
+
+    @app.get("/v1/keyframes/{batch_id}/{video_id}/{keyframe_ordinal}/image")
+    def ordinal_image(
+        batch_id: str,
+        video_id: str,
+        keyframe_ordinal: int,
+        rendition: Literal["detail"] | None = None,
+    ) -> Response:
+        return _image_response(
+            batch_id, video_id, keyframe_ordinal, ordinal=True, rendition=rendition
+        )
+
+    @app.get("/v1/frames/{batch_id}/{video_id}/{source_frame_idx}/image")
+    def frame_image(
+        batch_id: str,
+        video_id: str,
+        source_frame_idx: int,
+        rendition: Literal["detail"] | None = None,
+    ) -> Response:
+        return _image_response(
+            batch_id, video_id, source_frame_idx, ordinal=False, rendition=rendition
+        )
 
     @app.get("/v1/frames/{batch_id}/{video_id}/neighbors")
     def timestamp_neighbors(
@@ -4466,6 +4507,8 @@ def create_app(context: RuntimeContext) -> FastAPI:
             },
             "qa": {
                 "default_policy": "gemini_then_local",
+                "video_review": video_review,
+                "video_search": video_review and video_settings.get("search") is True,
                 "policies": ["gemini_then_local", "local_only"],
                 "stages": {
                     "retrieve": {"requires_vlm": False},
@@ -4510,14 +4553,16 @@ def create_app(context: RuntimeContext) -> FastAPI:
 
     @app.post("/v1/runtime/warmup/start")
     def start_runtime_warmup() -> dict[str, Any]:
-        """Release the local VLM and restart an idle or evicted warm-up."""
+        """Start an idle or evicted runtime, or retry eligible transient index failures."""
 
         warmup = getattr(context, "warmup", None)
         snapshot = _warmup_snapshot(context)
         if warmup is None or snapshot is None:
             raise HTTPException(status_code=503, detail="runtime warm-up is unavailable")
-        if str(snapshot.get("state", "idle")) in {"idle", "evicted"}:
-            _release_local_vlm(context)
+        state = str(snapshot.get("state", "idle"))
+        if state in {"idle", "evicted", "failed"}:
+            if state != "failed":
+                _release_local_vlm(context)
             start = getattr(warmup, "start", None)
             if callable(start):
                 start()
@@ -4570,9 +4615,17 @@ def create_app(context: RuntimeContext) -> FastAPI:
                 )
             return {"status": "ready", "workflow": workflow, "stage": stage}
         effective_workflow = "kis" if workflow == "qa" and stage == "retrieve" else workflow
+        checks = {}
+        probe = getattr(getattr(context, "readiness_service", None), "vbs_qdrant", None)
+        if str(getattr(context, "selected_batch_id", "")).startswith("vbs-") and callable(probe):
+            checks["vbs_qdrant"] = probe()
         snapshot = _warmup_snapshot(context)
+        if checks and checks["vbs_qdrant"]["state"] != "ready":
+            return {"status": "degraded", "workflow": workflow, "stage": stage,
+                    "checks": checks, "warmup": snapshot}
         if snapshot is None:
             return {
+                "checks": checks,
                 "status": "ready",
                 "workflow": workflow,
                 "stage": stage,
@@ -4591,6 +4644,7 @@ def create_app(context: RuntimeContext) -> FastAPI:
                         if effective_workflow == "trake"
                         else "runtime_not_ready"
                     ),
+                    "checks": checks,
                     "workflow": workflow,
                     "stage": stage,
                     "warmup": snapshot,
@@ -4598,6 +4652,7 @@ def create_app(context: RuntimeContext) -> FastAPI:
             )
         status = "ready" if selected.get("state") == "ready" else "degraded"
         return {
+            "checks": checks,
             "status": status,
             "workflow": workflow,
             "stage": stage,
@@ -4606,8 +4661,16 @@ def create_app(context: RuntimeContext) -> FastAPI:
 
     from src.browser_api import install_browser_routes
 
+    video_settings = context.config.get("video_qa", {})
+    video_review = video_settings.get("enabled") is True
+    if video_review:
+        from src.video_answer_api import install_video_review
+
+        install_video_review(app, context, validate_batches=_runtime_batch_filters)
+
     install_browser_routes(app, context, search=search, refine=refine,
-                           validate_batches=_runtime_batch_filters, public_hits=_public_hits)
+                           validate_batches=_runtime_batch_filters, public_hits=_public_hits,
+                           require_search=_require_search_usable)
     return app
 
 

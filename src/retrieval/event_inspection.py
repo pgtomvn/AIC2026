@@ -57,6 +57,9 @@ class EventInspector:
         def work() -> None:
             try:
                 value = self._inspect(references, question.strip(), deadline)
+            except TimeoutError:
+                # A deadline reached while resolving a frame has the same meaning as a timed-out wait.
+                value = {**fallback, "reason_code": "local_inference_deadline"}
             except Exception:
                 value = {**fallback, "reason_code": "local_inference_failed"}
             finally:
