@@ -1,6 +1,11 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+  <img src="docs/assets/banner-light.svg" width="100%" alt="EviBind. Many clues. One exact frame. Four streams of pictures, speech, on-screen text and objects meet at a single highlighted video frame.">
+</picture>
+
 # EviBind Browser — AIC 2026 Multimodal Video Retrieval
 
-[![CI](https://github.com/pgtomvn/AIC2026/actions/workflows/ci.yml/badge.svg)](https://github.com/pgtomvn/AIC2026/actions/workflows/ci.yml)
+[![CI](https://github.com/pgtomvn/EviBind/actions/workflows/ci.yml/badge.svg)](https://github.com/pgtomvn/EviBind/actions/workflows/ci.yml)
 ![Python 3.11](https://img.shields.io/badge/python-3.11-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -202,8 +207,8 @@ The supported workflow is **Windows PowerShell** with Python 3.11 managed by a p
 [uv](https://github.com/astral-sh/uv). CI also runs the checks on Ubuntu.
 
 ```powershell
-git clone https://github.com/pgtomvn/AIC2026.git
-cd AIC2026
+git clone https://github.com/pgtomvn/EviBind.git
+cd EviBind
 
 # Read-only environment inventory
 .\scripts\preflight.ps1 -SkipArchiveHash

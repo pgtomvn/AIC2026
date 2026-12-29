@@ -179,7 +179,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 $env:PYTHONUTF8 = "1"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
-git clone https://github.com/pgtomvn/AIC2026.git
+git clone https://github.com/pgtomvn/EviBind.git AIC2026
 Set-Location .\AIC2026
 
 git status --short
