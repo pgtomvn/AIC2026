@@ -174,6 +174,20 @@ def _endpoint(app, path: str, method: str):
     raise AssertionError(f"route not found: {method} {path}")
 
 
+def test_vbs_readyz_reports_live_status_without_repeating_the_audit(tmp_path):
+    context = _context(tmp_path, FakePipeline())
+    context.selected_batch_id = "vbs-v3c"
+    check = {"state": "unreachable", "latency_ms": 15}
+    context.readiness_service = SimpleNamespace(vbs_qdrant=lambda: check)
+    context.warmup = SimpleNamespace(snapshot=lambda: {"state": "ready", "search_usable": True})
+    ready = _endpoint(create_app(context), "/readyz", "GET")
+    for state in ("unreachable", "optimizing", "ready"):
+        check["state"] = state
+        result = ready()
+        assert result["status"] == ("ready" if state == "ready" else "degraded")
+        assert result["checks"]["vbs_qdrant"] == check
+
+
 def test_b02_ordinal_image_and_neighbor_routes_preserve_collisions(tmp_path):
     context = _context(tmp_path, FakePipeline())
     frames = {n: SimpleNamespace(

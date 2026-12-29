@@ -56,19 +56,20 @@ def _value(item: Mapping[str, Any], name: str) -> Any:
 def _round_robin_by_video(
     values: Sequence[tuple[int, Mapping[str, Any]]],
 ) -> list[tuple[int, Mapping[str, Any]]]:
-    groups: dict[str, deque[tuple[int, Mapping[str, Any]]]] = {}
-    order: list[str] = []
+    groups: dict[tuple[str, str], deque[tuple[int, Mapping[str, Any]]]] = {}
+    order: list[tuple[str, str]] = []
     for value in values:
         video_id, _ = canonical_key(value[1])
-        if video_id not in groups:
-            groups[video_id] = deque()
-            order.append(video_id)
-        groups[video_id].append(value)
+        video = (str(_value(value[1], "batch_id") or ""), video_id)
+        if video not in groups:
+            groups[video] = deque()
+            order.append(video)
+        groups[video].append(value)
     output: list[tuple[int, Mapping[str, Any]]] = []
     while any(groups.values()):
-        for video_id in order:
-            if groups[video_id]:
-                output.append(groups[video_id].popleft())
+        for video in order:
+            if groups[video]:
+                output.append(groups[video].popleft())
     return output
 
 
@@ -228,6 +229,8 @@ class VisualQARetriever:
     def _batch_id(item: Mapping[str, Any], batch_filters: tuple[str, ...]) -> str:
         batch_id = _value(item, "batch_id")
         if isinstance(batch_id, str) and batch_id:
+            if batch_filters and batch_id not in batch_filters:
+                raise ValueError("hit is outside the selected QA search scope")
             return batch_id
         if len(batch_filters) == 1:
             return batch_filters[0]
@@ -267,11 +270,17 @@ class VisualQARetriever:
                 identity = (batch_id, video_id, source_frame_idx)
                 dense_scores[identity] = max(score, dense_scores.get(identity, -math.inf))
         unique: list[tuple[int, Mapping[str, Any]]] = []
-        seen_frames: set[tuple[str, int]] = set()
-        retained_pseudo_times: dict[str, list[int]] = defaultdict(list)
-        retained_real_shots: dict[str, set[str]] = defaultdict(set)
+        seen_frames: set[tuple[str, str, int]] = set()
+        retained_pseudo_times: dict[tuple[str, str], list[int]] = defaultdict(list)
+        retained_real_shots: dict[tuple[str, str], set[str]] = defaultdict(set)
         for rank, hit in enumerate(hits, start=1):
-            key = canonical_key(hit)
+            try:
+                batch_id = self._batch_id(hit, filters)
+                video_id, index = canonical_key(hit)
+            except (KeyError, TypeError, ValueError):
+                continue
+            video = (batch_id, video_id)
+            key = (*video, index)
             if key in seen_frames:
                 continue
             timestamp = _value(hit, "timestamp_ms")
@@ -283,14 +292,14 @@ class VisualQARetriever:
             if is_pseudo_shot:
                 if any(
                     abs(timestamp_ms - prior_time) < self.pseudo_shot_separation_ms
-                    for prior_time in retained_pseudo_times[key[0]]
+                    for prior_time in retained_pseudo_times[video]
                 ):
                     continue
-                retained_pseudo_times[key[0]].append(timestamp_ms)
+                retained_pseudo_times[video].append(timestamp_ms)
             else:
-                if shot_id in retained_real_shots[key[0]]:
+                if shot_id in retained_real_shots[video]:
                     continue
-                retained_real_shots[key[0]].add(shot_id)
+                retained_real_shots[video].add(shot_id)
             seen_frames.add(key)
             unique.append((rank, hit))
         ordered = _round_robin_by_video(unique)

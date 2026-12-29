@@ -18,6 +18,7 @@ from src.retrieval.trake_snapshot import (
     TRAKETrajectorySnapshotError,
     TRAKETrajectorySnapshotStore,
 )
+from src.retrieval.v3c_trajectories import PagedVectors, V3CSource
 
 TRAKE_TRAJECTORY_CACHE_VERSION = "trake-trajectory-v4-shot-bounded"
 
@@ -46,7 +47,7 @@ class _BatchTrajectories:
     source_frame_indices: np.ndarray
     timestamps_ms: np.ndarray
     shot_codes: np.ndarray
-    vectors: np.ndarray
+    vectors: np.ndarray | PagedVectors
     video_slices: Mapping[str, slice]
     source_point_count: int
 
@@ -91,6 +92,7 @@ class TRAKETrajectoryCache:
         batch_size: int = 16_384,
         fingerprint_provider: Callable[[str], str] | None = None,
         snapshot_store: TRAKETrajectorySnapshotStore | None = None,
+        v3c_source: V3CSource | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         dimension = int(vector_size or getattr(vector_store, "vector_size", 0))
@@ -103,6 +105,7 @@ class TRAKETrajectoryCache:
         self.batch_size = batch_size
         self.fingerprint_provider = fingerprint_provider
         self.snapshot_store = snapshot_store
+        self.v3c_source = v3c_source
         self._monotonic = monotonic
         self._condition = threading.Condition(threading.RLock())
         self._entry: _BatchTrajectories | None = None
@@ -467,6 +470,23 @@ class TRAKETrajectoryCache:
                 built = existing
                 source = "memory"
                 reason_code = "memory_hit"
+            elif batch_id == "vbs-v3c" and self.v3c_source is not None and self.snapshot_store is not None:
+                with self._condition:
+                    self._entry = None
+                self._progress("trajectory_page_validation")
+                started = self._monotonic()
+                bind = getattr(self.vector_store, "for_batch", None)
+                store = bind(batch_id) if callable(bind) else self.vector_store
+                count = store.count({"batch_id": batch_id})
+                built, source = self.v3c_source.load(self.snapshot_store, fingerprint, count)
+                if self._fingerprint(batch_id) != fingerprint:
+                    raise ValueError("V3C version changed during warm-up")
+                reason_code = "trajectory_pages_ready"
+                elapsed = round((self._monotonic() - started) * 1000, 3)
+                if source == "disk":
+                    self._load_duration_ms = elapsed
+                else:
+                    self._build_duration_ms = elapsed
             else:
                 with self._condition:
                     self._entry = None

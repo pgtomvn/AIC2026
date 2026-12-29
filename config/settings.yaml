@@ -9,6 +9,7 @@ profile: laptop
 # Weights were chosen on the train/validation split of outputs/evaluation/user-qrels-20260905-v1.
 graph:
   enabled: true
+  topic_timeout_seconds: 0.25
   root: data/graphs
   fusion:
     k: 60
@@ -25,6 +26,12 @@ assistant:
   router: rules
   timeout_seconds: 6
   prewarm_vlm: false
+  # Text-only VBS helper. Called explicitly, independently of the VQA provider.
+  vbs_decomposition:
+    port: 11439
+    model: "qwen2.5:1.5b-instruct-q4_K_M"
+    digest: "65ec06548149b04c096a120e4a6da9d4017ea809c91734ea5631e89f96ddc57b"
+    timeout_seconds: 60
 
 runtime:
   default_batch_id: aic25-b1-reference
@@ -94,6 +101,64 @@ readiness:
         ocr: optional
         asr: optional
         accelerated_visual: optional
+    # Local ordered retrieval only. DRES vbs2027 keeps TRAKE submission disabled.
+    vbs-v3c:
+      kind: native
+      retrieval_enabled: true
+      trake_enabled: true
+      workflows:
+        kis: [visual]
+        qa: [visual, canonical_images]
+        trake: [visual]
+      channels:
+        visual: required
+        canonical_images: required
+        ollama_vlm: optional
+        gemini_vlm: optional
+        metadata: optional
+        semantic_text: optional
+        ocr: optional
+        asr: optional
+        organizer_clip: not_applicable
+        accelerated_visual: optional
+    vbs-mvk1:
+      kind: native
+      retrieval_enabled: true
+      trake_enabled: true
+      workflows:
+        kis: [visual]
+        qa: [visual, canonical_images]
+        trake: [visual]
+      channels:
+        visual: required
+        canonical_images: required
+        ollama_vlm: optional
+        gemini_vlm: optional
+        metadata: optional
+        semantic_text: optional
+        ocr: optional
+        asr: optional
+        organizer_clip: not_applicable
+        accelerated_visual: optional
+    vbs-mvk2:
+      kind: native
+      retrieval_enabled: true
+      trake_enabled: true
+      workflows:
+        kis: [visual]
+        qa: [visual, canonical_images]
+        trake: [visual]
+      channels:
+        visual: required
+        canonical_images: required
+        ollama_vlm: optional
+        gemini_vlm: optional
+        metadata: optional
+        semantic_text: optional
+        ocr: optional
+        asr: optional
+        organizer_clip: not_applicable
+        accelerated_visual: optional
   native_defaults:
     workflows:
       kis: [visual]
@@ -136,6 +201,9 @@ data:
   free_space_reserve_gib: 30
   thumbnail_max_dim: 512
   thumbnail_format: webp
+  # Optional extra canonical media roots (e.g. external SSD/HDD for VBS keyframes; overridable via AIC_MEDIA_ROOTS / AIC_VBS_DATA_ROOT).
+  allowed_media_roots: []
+  vbs_data_root: ""
 
 ingestion:
   stable_archive_seconds: 120
@@ -196,6 +264,10 @@ models:
     dtype: float16
     batch_size: 8
     max_batch_size: 32
+    # VBS automatic KIS only. Set entries to 0 to disable reuse.
+    vbs_query_cache_entries: 64
+    vbs_query_batch_size: 1
+    vbs_query_cuda_graph: true
     cache_dir: models/huggingface
     local_files_only: true
   organizer_clip:
@@ -326,6 +398,14 @@ models:
     vector_upsert_batch_size: 256
     siglip_initial_batch_size: 8
     siglip_max_batch_size: 16
+# Local keyframe browsing and question retrieval do not require external transfer.
+video_qa:
+  enabled: false
+  search: false
+  allow_gemini: false
+  # Exact [batch_id, video_id] pairs with independently verified transfer rights.
+  allowed_sources: []
+
 services:
   # Primary Visual Q&A model (single frame, minimal thinking, short JSON answer).
   gemini_vlm:
@@ -364,6 +444,17 @@ services:
     api_key_env: QDRANT_API_KEY
     grpc_port: 6334
     prefer_grpc: true
+    # Dedicated loopback Qdrant for VBS. gRPC uses the next port. Set null for shared storage.
+    vbs_http_port: 6343
+    # Cold on-disk HNSW reads can exceed the default gRPC deadline during extraction.
+    vbs_timeout_seconds: 60
+    vbs_search_timeout_seconds: 8
+    # Null leaves Qdrant's own default in place. hnsw_ef must exceed candidate_depths.visual to matter:
+    # 600 raised V3C top-300 overlap with a deeper search from 0.78 to 0.96 (T-49, 22/12/2026).
+    vbs_search:
+      rescore: null
+      oversampling: null
+      hnsw_ef: 600
     collections:
       native_frames: aic_native_{batch}_siglip2_b16_224_r75de2d55_768d_v1
       organizer_frames: aic25_b1_openclip_b32_quickgelu_openai_512d_v1
@@ -371,24 +462,53 @@ services:
       accelerated_frames: aic_native_{batch}_openclip_l14_quickgelu_dfn2b_fp5cac988a_768d_v1
       text_segments: aic_text_{batch}_vietnamese_embedding_r4ab46e46_meanpool_normalized_768d_v1
     distance: Cosine
-  # DRES evaluation server (VBS / HCMC AI Challenge). The address may also come from DRES_URL;
+    # Per-batch storage/quantization overrides (matched by exact batch_id or glob pattern).
+    batch_storage:
+      "vbs-*":
+        on_disk: true
+        hnsw_on_disk: true
+        scalar_quantization: int8
+        quantization_always_ram: true
+        quantization_quantile: 0.99
+  # DRES evaluation server (HCMC AI Challenge / VBS 2027). The address may also come from DRES_URL;
   # credentials are typed in the browser or read from DRES_USERNAME / DRES_PASSWORD in .env.
-  # Answer formats follow the AI Challenge convention; check them against the organizer's
-  # current guide before a round. Placeholders: {answer} {video_id} {time_ms} {frame} {frames}.
+  # Default profile is aic2026; set profile: vbs2027 (or DRES_PROFILE=vbs2027) for VBS 2027:
+  # plain-text QA answers, AVS point submissions, task-state gate, clock sync, and async logging.
   dres:
     url: ""
     url_env: DRES_URL
     username_env: DRES_USERNAME
     password_env: DRES_PASSWORD
+    profile: aic2026
+    profile_env: DRES_PROFILE
     timeout_seconds: 10
     collection: ""
-    qa_answer_spec: aic-2026-visual-qa-general-text-provisional-v1
-    formats:
-      qa_text: "QA-{answer}-{video_id}-{time_ms}"
-      trake_text: "TR-{video_id}-{frames}"
-      kis_end_offset_ms: 0
-    # VBS asks for result logs; enable to send the ranked list after each search.
-    log_results: false
+    # Per-dataset DRES mediaItemCollectionName overrides for VBS 2027; keep empty until organisers
+    # confirm exact collection names so unique mediaItemName IDs resolve safely across collections.
+    collections:
+      v3c: ""
+      mvk: ""
+      lhe: ""
+    profiles:
+      aic2026:
+        qa_answer_spec: aic-2026-visual-qa-general-text-provisional-v1
+        trake_enabled: true
+        require_running_task: false
+        log_results: false
+        log_queries: false
+        formats:
+          qa_text: "QA-{answer}-{video_id}-{time_ms}"
+          trake_text: "TR-{video_id}-{frames}"
+          kis_end_offset_ms: 0
+      vbs2027:
+        qa_answer_spec: ""
+        trake_enabled: false
+        require_running_task: true
+        log_results: true
+        log_queries: true
+        formats:
+          qa_text: "{answer}"
+          kis_end_offset_ms: 0
     submission_log: logs/dres-submissions.jsonl
   meilisearch:
     url: http://127.0.0.1:7700
@@ -407,8 +527,15 @@ retrieval:
   all_batches:
     # Rollback changes only this flag; neither corpus nor index is modified.
     enabled: true
+  vbs_all_batches:
+    # Optional multi-collection search across VBS datasets once all configured VBS batches are indexed.
+    enabled: false
+    batches: [vbs-v3c, vbs-mvk1, vbs-mvk2]
   interactive:
-    # Production tools are explicit user actions; no unvalidated automatic rank changes.
+    # Revisit up to two V3C slots below rank 20 on plain top-50 Scene searches.
+    v3c_scene_tail: true
+    # Experimental recovery of missed V3C moments in the same two late slots.
+    v3c_moment_recovery: false
     schema_version: 1
     feedback_enabled: true
     conversation_enabled: true
@@ -419,6 +546,8 @@ retrieval:
     event_inspection_enabled: false  # local inference smoke failed; keep isolated until verified
   # Canonical metadata only; scalar restores the per-hit lookup implementation.
   metadata_resolution: asr_only_batched
+  # VBS text hits can use bounded frame and midpoint reads in automatic KIS too.
+  vbs_batch_anchors: true
   top_k: 100
   rrf_k: 60
   semantic_views:
@@ -433,6 +562,8 @@ retrieval:
   candidate_rescue:
     # Shadow executes and diagnoses rescue, but never changes returned ranks.
     mode: shadow
+    # Extra overfetch and grouped reads for offline diagnostics only in VBS.
+    vbs_shadow_reads: false
     sample_size: 50
     min_unique_videos: 15
     max_top_video_share: 0.25
@@ -521,6 +652,8 @@ retrieval:
     enabled: true
     object_batch_id: aic25-b1-reference
     object_archive: objects-aic25-b1.zip
+    # Optional VISIONE detections converted to the organizer JSON layout.
+    vbs_mvk1_object_archive: data/graphs/vbs-mvk1/objects.zip
     object_confidence_threshold: 0.50
     object_max_member_bytes: 1048576
     object_cache_entries: 2048
@@ -530,10 +663,17 @@ retrieval:
     # Cooperative verification budget after separately timed evidence prefetch.
     # Engineering limit for the laptop; not selected using test-set accuracy.
     verification_budget_ms: 20
+    # Up to four concurrent V3C branches share CPU time during verification.
+    v3c_verification_budget_ms: 80
     spatial_beta: 0.35
     color_candidate_depth: 8
     color_absent_multiplier: 0.65
     color_image_dimension: 224
+    # Optional VBS descriptors. Read-only for searches, built explicitly per batch.
+    vbs_hsv_index:
+      enabled: false
+      path: data/cache/vbs-hsv.sqlite3
+      max_bytes: 1073741824
     color_workers: 2
     color_cache_entries: 512
     color_cache_bytes: 16777216
@@ -600,6 +740,7 @@ retrieval:
     grouped_search_workers: 8
     vector_scroll_batch_size: 4096
     persist_trajectory_cache: true
+    v3c_local_trajectory_pages: true
     trajectory_snapshot_schema_version: 2
     trajectory_snapshot_lock_timeout_seconds: 600
     global_weight: 0.25

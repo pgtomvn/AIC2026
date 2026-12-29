@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -106,6 +108,132 @@ def _repository(tmp_path: Path) -> ArtifactRepository:
     repository = ArtifactRepository(tmp_path / "state" / "artifacts.sqlite3")
     repository.initialize()
     return repository
+
+
+@pytest.fixture
+def repo_with_frames(tmp_path: Path) -> ArtifactRepository:
+    repository = _repository(tmp_path)
+    repository.upsert_frames(
+        [_frame(i, i * 1_000, batch_id="vbs-v3c", video_id="00001") for i in range(2)]
+    )
+    return repository
+
+
+def test_get_frames_reuses_one_read_only_connection_per_thread(
+    repo_with_frames: ArtifactRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = []
+    real = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: opened.append(a) or real(*a, **k))
+    for _ in range(3):
+        assert ("00001", 0) in repo_with_frames.get_frames("vbs-v3c", [("00001", 0)])
+    assert len(opened) == 1
+
+
+def test_reader_sees_frames_committed_after_it_opened(repo_with_frames: ArtifactRepository) -> None:
+    repo = repo_with_frames
+    assert repo.get_frames("vbs-v3c", [("00002", 0)]) == {}
+    reader = repo.read_connection()
+    new_frame = _frame(0, 0, batch_id="vbs-v3c", video_id="00002")
+    repo.upsert_frame(new_frame)
+    assert repo.get_frames("vbs-v3c", [("00002", 0)]) == {("00002", 0): new_frame}
+    assert repo.read_connection() is reader
+
+
+def test_read_connection_rejects_writes(repo_with_frames: ArtifactRepository) -> None:
+    reader = repo_with_frames.read_connection()
+    assert reader.execute("PRAGMA query_only").fetchone()[0] == 1
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        reader.execute("DELETE FROM canonical_frames")
+    # Even disabling the pragma must not grant write access to the main DB.
+    reader.execute("PRAGMA query_only=OFF")
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        reader.execute("DELETE FROM canonical_frames")
+
+
+def test_wal_writer_commits_during_read_and_next_lookup_sees_new_frame(
+    repo_with_frames: ArtifactRepository,
+) -> None:
+    repo = repo_with_frames
+    reader = repo.read_connection()
+    assert reader.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    new_frame = _frame(0, 0, batch_id="vbs-v3c", video_id="00002")
+    with closing(reader.execute("SELECT video_id FROM canonical_frames")) as snapshot:
+        assert snapshot.fetchone()[0] == "00001"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(repo.upsert_frame, new_frame).result(timeout=10).inserted == 1
+        assert [row[0] for row in snapshot] == ["00001"]
+    assert repo.get_frames("vbs-v3c", [("00002", 0)]) == {("00002", 0): new_frame}
+    assert repo.read_connection() is reader
+
+
+def test_reader_escapes_uri_and_sets_connection_pragmas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows prohibits a literal '?' in filenames. Keep an encoded-looking '%' there too.
+    filename = "tư liệu #1 %3F.sqlite3" if tmp_path.drive else "tư liệu #1 ? %3F.sqlite3"
+    repo = ArtifactRepository(tmp_path / filename, busy_timeout_ms=1234)
+    repo.initialize()
+    repo.upsert_frame(_frame(0, 0))
+    # Exercise a database on D: from the profile drive (usually C:) on Windows.
+    if tmp_path.drive and tmp_path.drive != Path.home().drive:
+        monkeypatch.chdir(Path.home().anchor)
+    reader = repo.read_connection()
+    assert Path(reader.execute("PRAGMA database_list").fetchone()["file"]).samefile(repo.path)
+    assert reader.execute("PRAGMA busy_timeout").fetchone()[0] == 1234
+    assert reader.execute("PRAGMA cache_size").fetchone()[0] == -65536
+    assert reader.execute("PRAGMA mmap_size").fetchone()[0] == 268435456
+    assert repo.get_frames("b2", [("L99_V001", 0)]) == {("L99_V001", 0): _frame(0, 0)}
+
+
+def test_close_releases_all_thread_readers_and_allows_reuse(
+    repo_with_frames: ArtifactRepository,
+) -> None:
+    repo = repo_with_frames
+    main = repo.read_connection()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(repo.read_connection).result()
+        assert worker is not main
+        assert pool.submit(repo.read_connection).result() is worker
+        repo.close()
+        repo.close()
+        for reader in (main, worker):
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                reader.execute("SELECT 1")
+        assert ("00001", 0) in pool.submit(repo.get_frames, "vbs-v3c", [("00001", 0)]).result()
+
+
+def test_exited_search_pool_releases_reader(repo_with_frames: ArtifactRepository) -> None:
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(repo_with_frames.read_connection).result()
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        reader.execute("SELECT 1")
+
+
+def test_api_shutdown_closes_artifact_readers(repo_with_frames: ArtifactRepository) -> None:
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from src.api import create_app
+
+    context = SimpleNamespace(
+        config={}, pipeline=SimpleNamespace(), artifact_repository=repo_with_frames
+    )
+    with TestClient(create_app(context)):
+        reader = repo_with_frames.read_connection()
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        reader.execute("SELECT 1")
+
+
+def test_search_metadata_lookups_share_the_frame_reader(repo_with_frames: ArtifactRepository) -> None:
+    repo = repo_with_frames
+    statements: list[str] = []
+    repo.read_connection().set_trace_callback(statements.append)
+    assert repo.get_frame("vbs-v3c", "00001", 0) is not None
+    assert repo.get_ordinal_frame("aic26-b2", "M08_V001", 1) is None
+    assert repo.nearest_frame("vbs-v3c", "00001", 500) is not None
+    assert len(statements) == 3
 
 
 def test_constructor_is_side_effect_free_and_initialize_enables_wal(

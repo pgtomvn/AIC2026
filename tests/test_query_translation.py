@@ -53,6 +53,13 @@ class _Translator:
     (
         ("một người đang đọc bản tin", "vi"),
         ("nguoi dan ong deo kinh", "vi"),
+        ("co gai doi mu tim", "vi"),
+        ("a man in a café", "en"),
+        ("a tin can on a mat", "en"),
+        ("co gai an banh mi to tren bai bien", "vi"),
+        ("mot nhom nguoi in to roi tren xe may", "vi"),
+        ("a diver at Bai Bien resort in the sea", "en"),
+        ("a sign on the Mot Nhom cafe", "en"),
         ("người wearing glasses", "vi"),
         ("a man wearing glasses", "en"),
         ("雨の中を歩く人", "unknown"),

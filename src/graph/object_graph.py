@@ -297,6 +297,40 @@ def _gap(left: np.ndarray, right: np.ndarray) -> float:
     return max(dx, dy)
 
 
+def _distinct_detections(ranked: list[int], boxes: np.ndarray) -> list[int]:
+    """Greedy IoU suppression in score order. Only a retained box can suppress another."""
+    if len(ranked) < 2:
+        return ranked
+    kept: list[int] = []
+    if 7 <= len(ranked) <= 128:
+        # Bound the pair matrix on crowded frames. Mirror the scalar path's
+        # float32 subtraction followed by Python float products near IoU 0.5.
+        y, x, bottom, right = boxes[ranked].T
+        areas = (bottom - y).astype(np.float64) * (right - x).astype(np.float64)
+        height = np.minimum.outer(bottom, bottom) - np.maximum.outer(y, y)
+        width = np.minimum.outer(right, right) - np.maximum.outer(x, x)
+        overlap = np.maximum(height, 0).astype(np.float64) * np.maximum(width, 0)
+        union = np.add.outer(areas, areas) - overlap
+        # The constructor validates positive-area boxes before float32 conversion.
+        duplicate = (union > 0) & (overlap >= 0.5 * union)
+        blocked = np.zeros(len(ranked), dtype=bool)
+        for i, detection in enumerate(ranked):
+            if not blocked[i]:
+                kept.append(detection)
+                blocked |= duplicate[i]
+        return kept
+
+    for detection in ranked:
+        for other in kept:
+            intersection = _intersection(boxes[detection], boxes[other])
+            union = _area(boxes[detection]) + _area(boxes[other]) - intersection
+            if union > 0 and intersection / union >= 0.5:
+                break
+        else:
+            kept.append(detection)
+    return kept
+
+
 def predicate_holds(predicate: str, subject: np.ndarray, obj: np.ndarray, margin: float = 0.03) -> bool:
     """Evaluate one predicate over ``[ymin, xmin, ymax, xmax]`` normalized boxes."""
 
@@ -304,7 +338,6 @@ def predicate_holds(predicate: str, subject: np.ndarray, obj: np.ndarray, margin
         return False
     sx, sy = _box_center(subject)
     ox, oy = _box_center(obj)
-    inter = _intersection(subject, obj)
     if predicate == "left_of":
         return sx + margin < ox
     if predicate == "right_of":
@@ -313,6 +346,7 @@ def predicate_holds(predicate: str, subject: np.ndarray, obj: np.ndarray, margin
         return sy + margin < oy
     if predicate == "below":
         return sy > oy + margin
+    inter = _intersection(subject, obj)
     if predicate == "near":
         return inter > 0 or _gap(subject, obj) <= 0.10
     if predicate == "inside":
@@ -537,21 +571,17 @@ class ObjectGraphIndex:
             raise ValueError("object queries support at most eight nodes")
         classes, scores, boxes = self._frame_detections(frame)
         options: list[list[int]] = []
+        by_classes: dict[frozenset[int], list[int]] = {}
         for node in query.nodes:
-            mask = np.isin(classes, list(node.classes)) & (scores >= self.match_confidence)
-            ranked = [int(item) for item in np.flatnonzero(mask)[np.argsort(-scores[mask])]]
-            deduplicated: list[int] = []
-            for detection in ranked:
-                duplicate = False
-                for kept in deduplicated:
-                    intersection = _intersection(boxes[detection], boxes[kept])
-                    union = _area(boxes[detection]) + _area(boxes[kept]) - intersection
-                    if union > 0 and intersection / union >= 0.5:
-                        duplicate = True
-                        break
-                if not duplicate:
-                    deduplicated.append(detection)
-            options.append(deduplicated)
+            if node.classes not in by_classes:
+                if len(node.classes) == 1:
+                    mask = classes == next(iter(node.classes))
+                else:
+                    mask = np.isin(classes, list(node.classes))
+                mask &= scores >= self.match_confidence
+                ranked = np.flatnonzero(mask)[np.argsort(-scores[mask])].tolist()
+                by_classes[node.classes] = _distinct_detections(ranked, boxes)
+            options.append(by_classes[node.classes])
         index = {node.node_id: position for position, node in enumerate(query.nodes)}
         if len(index) != len(query.nodes) or any(
             edge.subject not in index or edge.object not in index or edge.predicate not in PREDICATES

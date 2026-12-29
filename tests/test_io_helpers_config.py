@@ -162,6 +162,22 @@ def test_load_config_resolves_batch_with_process_then_dotenv_precedence(
     assert io_helpers.load_config()["runtime"]["default_batch_id"] == "process-batch"
 
 
+def test_video_review_flags_do_not_grant_external_transfer(tmp_path: Path, monkeypatch) -> None:
+    _write_project_files(
+        tmp_path,
+        "video_qa:\n  enabled: false\n  search: false\n  allow_gemini: false\n",
+        "AIC_VIDEO_REVIEW=on\nAIC_VIDEO_SEARCH=1\n",
+    )
+    _point_loader_at(monkeypatch, tmp_path)
+    monkeypatch.delenv("AIC_VIDEO_REVIEW", raising=False)
+    monkeypatch.delenv("AIC_VIDEO_SEARCH", raising=False)
+    assert io_helpers.load_config()["video_qa"] == {
+        "enabled": True, "search": True, "allow_gemini": False
+    }
+    monkeypatch.setenv("AIC_VIDEO_SEARCH", "off")
+    assert io_helpers.load_config()["video_qa"]["search"] is False
+
+
 def test_load_config_rejects_unsafe_selected_batch(tmp_path: Path, monkeypatch) -> None:
     _write_project_files(
         tmp_path,

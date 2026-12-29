@@ -6,11 +6,13 @@ import heapq
 import re
 import threading
 import unicodedata
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from inspect import Parameter, signature
-from typing import Any, Mapping, Protocol, Sequence
+from time import monotonic
+from typing import Any, Mapping, NamedTuple, Protocol, Sequence
 
 import numpy as np
 
@@ -23,10 +25,28 @@ from src.contracts import (
 )
 from src.query.entity_extractor import fold_entity_text
 from src.query.translator import QueryProcessing, QueryTextAdapter, QueryVariant
+from src.retrieval.batch_scope import VBS_BATCHES
 from src.retrieval.trake_scope import trake_filters, trake_video_allowed
 from src.retrieval.trake_trajectory_cache import TRAKETrajectoryCache
+from src.retrieval.v3c_trajectories import PagedVectors
 
 TRAKE_ALIGNMENT_VERSION = "trake-exact-alignment-v5-entity-routing"
+
+
+@dataclass(slots=True)
+class _SpanBudget:
+    """Seconds available for constrained alignment across all batches of a request."""
+
+    remaining: float = 2.0
+
+
+class _SpanTimeout(TimeoutError):
+    pass
+
+
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and monotonic() >= deadline:
+        raise _SpanTimeout("TRAKE span alignment deadline exceeded")
 
 
 class TextEncoder(Protocol):
@@ -169,9 +189,19 @@ class _TemporalPrefixBest:
         return selected
 
 
+class _AlignmentInput(NamedTuple):
+    stage_a_score: float
+    source_frames: np.ndarray
+    timestamps_ms: np.ndarray
+    stage_similarities: np.ndarray
+    global_score: float
+    shot_ids: Sequence[str | None] | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class _RankedAlignment:
     video_id: str
+    primary: tuple[tuple[int, ...], float]
     source_frame_indices: tuple[int, ...]
     timestamps_ms: tuple[int, ...]
     similarities: tuple[float, ...]
@@ -245,6 +275,203 @@ def _nonnegative_penalty(value: float, *, name: str) -> float:
     return float(value)
 
 
+def _best_window(
+    matrix: np.ndarray,
+    frames: tuple[int, ...],
+    starts: np.ndarray,
+    stops: np.ndarray,
+    deadline: float | None,
+) -> tuple[int, int]:
+    """Find optimal inclusive endpoints under an additive stage objective.
+
+    A row fixes the first frame. Column d at stage k represents the frame at
+    start + k + d. Its predecessor can have any offset <= d. Prefix maxima
+    therefore enforce strictly increasing positions without enumerating paths.
+    Bound scratch space even for unusually dense videos.
+    """
+    stages, n = matrix.shape
+    width = int((stops - starts).max()) - stages + 1
+    block_size = max(1, 65_536 // width)
+    best = None
+    for offset in range(0, len(starts), block_size):
+        _check_deadline(deadline)
+        first = starts[offset : offset + block_size]
+        stop = stops[offset : offset + block_size]
+        offsets = np.arange(int((stop - first).max()) - stages + 1)
+        base = first[:, None] + offsets
+        scores = matrix[0, first, None]
+        for k in range(1, stages):
+            scores = scores + matrix[k, np.minimum(base + k, n - 1)]
+            if k + 1 < stages:
+                np.maximum.accumulate(scores, axis=1, out=scores)
+        # Invalid padding is a suffix and cannot affect earlier prefix maxima.
+        scores[base + stages - 1 >= stop[:, None]] = -np.inf
+        column = scores.argmax(axis=1)
+        totals = scores[np.arange(len(first)), column]
+        for i in np.flatnonzero(totals == totals.max()):
+            left = int(first[i])
+            right = left + stages - 1 + int(column[i])
+            key = (-float(totals[i]), frames[right] - frames[left], left, right)
+            if best is None or key < best:
+                best = key
+    assert best is not None
+    return best[2], best[3] + 1
+
+
+_Frontier = tuple[_DPState, ...]
+
+
+def _merge_prefixes(earliest: int, *prefixes: _Frontier) -> _Frontier:
+    """Keep the best chain for every possible future lower bound on its start."""
+    by_start: dict[int, _DPState] = {}
+    for prefix in prefixes:
+        for state in prefix:
+            start = state.path[0]
+            if start < earliest:
+                break  # Latest starts first.
+            old = by_start.get(start)
+            if old is None or state.score > old.score or (
+                state.score == old.score and state.path < old.path
+            ):
+                by_start[start] = state
+    # A later start with an equal or better score wins every future tie and
+    # expires later. A weaker later start must survive until the winner expires.
+    kept = []
+    for start in sorted(by_start, reverse=True):
+        state = by_start[start]
+        if not kept or state.score > kept[-1].score:
+            kept.append(state)
+    return tuple(kept)
+
+
+def _shift_scores(prefix: _Frontier, delta: float) -> _Frontier:
+    return tuple(_DPState(state.score + delta, state.path) for state in prefix)
+
+
+class _SpanPrefixBest:
+    """Prefix maxima indexed by start, with the same soft gap as _TemporalPrefixBest."""
+
+    def __init__(self, gap_ms: int | None, cost: float) -> None:
+        self.gap_ms = gap_ms
+        self.cost = cost
+        self.best: _Frontier = ()
+        self.old: _Frontier = ()
+        self.incoming: list[tuple[int, _Frontier]] = []
+        self.outgoing: list[tuple[int, _Frontier, _Frontier]] = []
+
+    def add(self, time: int, states: _Frontier, earliest: int) -> None:
+        self.best = _merge_prefixes(earliest, self.best, states)
+        if self.gap_ms is not None:
+            self.incoming.append((time, states))
+
+    def at(self, time: int, earliest: int) -> _Frontier:
+        if self.gap_ms is None:
+            return self.best
+        cutoff = time - self.gap_ms
+        # Two stacks form a sliding maximum queue. Each endpoint moves once.
+        # Its suffix maximum exposes the runner-up when the oldest gap expires.
+        while True:
+            if not self.outgoing and self.incoming and self.incoming[0][0] < cutoff:
+                self.best = ()
+                suffix: _Frontier = ()
+                while self.incoming:
+                    tick, states = self.incoming.pop()
+                    suffix = _merge_prefixes(earliest, suffix, states)
+                    self.outgoing.append((tick, states, suffix))
+            if not self.outgoing or self.outgoing[-1][0] >= cutoff:
+                break
+            tick, states, _ = self.outgoing.pop()
+            self.old = _merge_prefixes(
+                earliest, self.old, _shift_scores(states, self.cost * tick / 1000)
+            )
+        return _merge_prefixes(
+            earliest,
+            self.best,
+            self.outgoing[-1][2] if self.outgoing else (),
+            _shift_scores(self.old, -self.cost * cutoff / 1000),
+        )
+
+
+def _bounded_alignment(
+    matrix: np.ndarray,
+    frames: tuple[int, ...],
+    times: tuple[int, ...],
+    shots: tuple[str | None, ...],
+    span_ms: int,
+    max_gap_ms: int | None,
+    gap_cost: float,
+    shot_cost: float,
+    deadline: float | None,
+) -> tuple[tuple[int, ...], float] | None:
+    """Sweep the timeline once, expiring infeasible starts at every stage."""
+    stages, n = matrix.shape
+    # Python integer addition avoids overflow on timestamps near the int64 limit.
+    stops = np.fromiter(
+        (bisect_right(times, t + span_ms) for t in times[: n - stages + 1]),
+        dtype=np.intp,
+    )
+    starts = np.flatnonzero(stops - np.arange(len(stops)) >= stages)
+    if not len(starts):
+        return None
+    if not gap_cost or (max_gap_ms is not None and max_gap_ms >= span_ms):
+        max_gap_ms = None
+    if not shot_cost and max_gap_ms is None:
+        # Reconstruct only the winning window with the normal DP and its tie rules.
+        start, stop = _best_window(matrix, frames, starts, stops[starts], deadline)
+        result = strict_monotonic_alignment(
+            matrix[:, start:stop], frames[start:stop], deadline=deadline
+        )
+        assert result is not None
+        local, score = result
+        return tuple(i + start for i in local), score
+
+    prefixes = [_SpanPrefixBest(max_gap_ms, gap_cost) for _ in range(stages - 1)]
+    by_shot: list[dict[str | None, _SpanPrefixBest]] = [
+        defaultdict(lambda: _SpanPrefixBest(max_gap_ms, gap_cost)) for _ in prefixes
+    ]
+    last = {shot: i for i, shot in enumerate(shots)}
+    previous: list[_Frontier] = [()] * stages
+    best = None
+    earliest = 0
+    for i, tick in enumerate(times):
+        _check_deadline(deadline)
+        while times[earliest] < tick - span_ms:
+            earliest += 1
+        # Descending order prevents this frame from satisfying two stages.
+        for k in range(min(i, stages - 1), 0, -1):
+            prefix = prefixes[k - 1]
+            groups = by_shot[k - 1]
+            prior = previous[k - 1]
+            if prior:
+                prior_tick = times[i - 1] - times[0]
+                prefix.add(prior_tick, prior, earliest)
+                shot = shots[i - 1]
+                if shot_cost and (shot is None or last[shot] >= i):
+                    groups[shot].add(prior_tick, prior, earliest)
+            now = tick - times[0]
+            options = prefix.at(now, earliest)
+            if shot_cost and shots[i] is not None:
+                options = _merge_prefixes(
+                    earliest,
+                    _shift_scores(options, -shot_cost),
+                    *(groups[key].at(now, earliest) for key in (None, shots[i]) if key in groups),
+                )
+                if last[shots[i]] == i:
+                    groups.pop(shots[i], None)
+            value = float(matrix[k, i])
+            previous[k] = tuple(
+                _DPState(state.score + value, state.path + (i,))
+                for state in options if state.path[0] >= earliest
+            )
+        previous[0] = (_DPState(float(matrix[0, i]), (i,)),)
+        if previous[-1]:
+            winner = previous[-1][-1]
+            key = (-winner.score, frames[i] - frames[winner.path[0]], winner.path)
+            if best is None or key < best:
+                best = key
+    return None if best is None else (best[2], -best[0] / stages)
+
+
 def strict_monotonic_alignment(
     similarities: np.ndarray,
     source_frame_indices: Sequence[int] | None = None,
@@ -254,6 +481,8 @@ def strict_monotonic_alignment(
     max_gap_ms: int | None = None,
     gap_penalty_per_second: float = 0.0,
     shot_boundary_penalty: float = 0.0,
+    max_span_ms: int | None = None,
+    deadline: float | None = None,
 ) -> tuple[tuple[int, ...], float] | None:
     """Align stages to a strict timeline with optional transition penalties.
 
@@ -263,8 +492,12 @@ def strict_monotonic_alignment(
     carry known, different shot IDs. Returned positions index columns in
     ``similarities``; the score is the penalized stage mean. Ties prefer the
     shorter source-frame span, then the lexicographically earlier frame chain.
+    An optional max_span_ms strictly limits elapsed time from first to last
+    stage, independently of the soft cost on individual gaps. An optional
+    monotonic deadline raises TimeoutError so the caller can retry unbounded.
     """
 
+    _check_deadline(deadline)
     matrix = np.asarray(similarities, dtype=np.float64)
     if matrix.ndim != 2:
         raise ValueError("similarities must have shape (N, T)")
@@ -273,6 +506,15 @@ def strict_monotonic_alignment(
     stage_count, frame_count = matrix.shape
     if stage_count < 1:
         raise ValueError("similarities must contain at least one stage")
+    if max_span_ms is not None:
+        if (
+            isinstance(max_span_ms, bool)
+            or not isinstance(max_span_ms, (int, np.integer))
+            or max_span_ms <= 0
+        ):
+            raise ValueError("max_span_ms must be a positive integer or None")
+        if timestamps_ms is None:
+            raise ValueError("timestamps_ms is required for max_span_ms")
     if frame_count < stage_count:
         return None
     frames = (
@@ -334,12 +576,25 @@ def strict_monotonic_alignment(
     apply_shot_penalty = boundary_penalty > 0.0 and any(
         shot_id is not None for shot_id in shots
     )
+    if max_span_ms is not None and stage_count > 1 and timestamps[-1] - timestamps[0] > max_span_ms:
+        return _bounded_alignment(
+            matrix,
+            frames,
+            timestamps,
+            shots,
+            int(max_span_ms),
+            max_gap_ms,
+            gap_penalty,
+            boundary_penalty if apply_shot_penalty else 0.0,
+            deadline,
+        )
 
     previous: list[_DPState | None] = [
         _DPState(float(matrix[0, frame_index]), (frame_index,))
         for frame_index in range(frame_count)
     ]
     for stage_index in range(1, stage_count):
+        _check_deadline(deadline)
         current: list[_DPState | None] = [None] * frame_count
         if gap_penalty == 0.0 and boundary_penalty == 0.0:
             prefix_best: _DPState | None = None
@@ -449,6 +704,124 @@ def strict_monotonic_alignment(
     if best is None:
         return None
     return best.path, best.score / stage_count
+
+
+def distinct_sequences(
+    scores: np.ndarray,
+    timestamps_ms: Sequence[int],
+    *,
+    max_span_ms: int,
+    limit: int = 3,
+    source_frame_indices: Sequence[int] | None = None,
+    shot_ids: Sequence[str | None] | None = None,
+    max_gap_ms: int | None = None,
+    gap_penalty_per_second: float = 0.0,
+    shot_boundary_penalty: float = 0.0,
+    deadline: float | None = None,
+    _primary: tuple[tuple[int, ...], float] | None = None,
+) -> list[tuple[tuple[int, ...], float]]:
+    """Choose the best strict path, then re-solve on either side with a 1 s margin.
+
+    Positions always index the original timeline. Re-solving on contiguous slices
+    prevents a later candidate from spanning an already selected occurrence.
+    """
+    if type(limit) is not int or not 1 <= limit <= 3:
+        raise ValueError("limit must be an integer from 1 to 3")
+    if scores.ndim != 2 or scores.shape[1] != len(timestamps_ms):
+        raise ValueError("one score column is required for each timestamp")
+    frames = range(len(timestamps_ms)) if source_frame_indices is None else source_frame_indices
+    if len(frames) != len(timestamps_ms) or (shot_ids is not None and len(shot_ids) != len(frames)):
+        raise ValueError("timeline metadata length mismatch")
+    # Each available interval contributes only its best path.
+    options = []
+    chosen = []
+
+    def add(start: int, stop: int) -> None:
+        result = strict_monotonic_alignment(
+            scores[:, start:stop],
+            frames[start:stop],
+            timestamps_ms=timestamps_ms[start:stop],
+            shot_ids=None if shot_ids is None else shot_ids[start:stop],
+            max_gap_ms=max_gap_ms,
+            gap_penalty_per_second=gap_penalty_per_second,
+            shot_boundary_penalty=shot_boundary_penalty,
+            max_span_ms=max_span_ms,
+            deadline=deadline,
+        )
+        if result is None:
+            return
+        local, score = result
+        path = tuple(i + start for i in local)
+        span = int(frames[path[-1]]) - int(frames[path[0]])
+        options.append((-score, span, path, start, stop))
+
+    if _primary is None:
+        add(0, len(timestamps_ms))
+    else:
+        # The pipeline already solved the complete timeline during ranking.
+        path, score = _primary
+        span = int(frames[path[-1]]) - int(frames[path[0]])
+        options.append((-score, span, path, 0, len(timestamps_ms)))
+    while options:
+        best = min(options)
+        options.remove(best)
+        negative, _, path, start, stop = best
+        chosen.append((path, -negative))
+        if len(chosen) == limit:
+            break
+        left = bisect_right(timestamps_ms, int(timestamps_ms[path[0]]) - 1000, start, path[0])
+        right = bisect_left(timestamps_ms, int(timestamps_ms[path[-1]]) + 1000, path[-1] + 1, stop)
+        if left - start >= scores.shape[0]:
+            add(start, left)
+        if stop - right >= scores.shape[0]:
+            add(right, stop)
+    return chosen
+
+
+def encode_trake_prompts(
+    encoder: TextEncoder,
+    request: TRAKEQueryRequest,
+    *,
+    channel_name: str,
+    adapter: QueryTextAdapter,
+) -> tuple[tuple[np.ndarray, ...], tuple[QueryProcessing, ...]]:
+    """Encode the global description and all stage variants in one consistent batch."""
+    texts = (request.global_description, *(stage.description for stage in request.stages))
+    overrides = (
+        request.global_description_en,
+        *(stage.description_en for stage in request.stages),
+    )
+    constraints = (
+        request.global_entity_constraints,
+        *(stage.entity_constraints for stage in request.stages),
+    )
+    processings: list[QueryProcessing] = []
+    variants_by_prompt: list[tuple[QueryVariant, ...]] = []
+    for prompt_index, (text, override, entity_constraints) in enumerate(
+        zip(texts, overrides, constraints, strict=True)
+    ):
+        processing = adapter.prepare(
+            text,
+            language_hint=request.query_language,
+            english_override=override,
+            entity_constraints=entity_constraints,
+            prompt_index=prompt_index,
+        )
+        variants = adapter.dense_variants(channel_name, processing)
+        if not variants:
+            raise RuntimeError("translation_unavailable")
+        processings.append(processing)
+        variants_by_prompt.append(variants)
+
+    flattened = [variant.text for variants in variants_by_prompt for variant in variants]
+    matrix = _normalized_matrix(encoder.encode_text(flattened), name="query embeddings")
+    query_sets: list[np.ndarray] = []
+    cursor = 0
+    for variants in variants_by_prompt:
+        stop = cursor + len(variants)
+        query_sets.append(matrix[cursor:stop])
+        cursor = stop
+    return tuple(query_sets), tuple(processings)
 
 
 class TRAKEPipeline:
@@ -581,12 +954,47 @@ class TRAKEPipeline:
                 scores[key] = max(numeric, scores.get(key, -float("inf")))
         return scores
 
+    @staticmethod
+    def _snapshot_groups(
+        queries: np.ndarray,
+        vectors: np.ndarray | PagedVectors,
+        slices: Mapping[str, slice],
+        depth: int,
+        frame_scores: np.ndarray | None = None,
+    ) -> tuple[list[dict[str, Any]], ...]:
+        """Rank each variant by the exact maximum over each video's cached frames."""
+        videos = sorted(slices, key=lambda v: slices[v].start)
+        maxima = np.empty((len(queries), len(videos)), dtype=np.float32)
+        # Snapshots pack nonempty timelines back-to-back. Process whole videos
+        # in blocks to avoid allocating a full prompt-by-corpus score matrix.
+        for start in range(0, len(videos), 64):
+            block = videos[start : start + 64]
+            first, stop = slices[block[0]].start, slices[block[-1]].stop
+            offsets = [slices[v].start - first for v in block]
+            scores = (
+                frame_scores[:, first:stop]
+                if frame_scores is not None
+                else queries @ vectors[first:stop].T
+            )
+            maxima[:, start : start + len(block)] = np.maximum.reduceat(scores, offsets, axis=1)
+        ids = np.asarray(videos, dtype=str)
+        return tuple(
+            [
+                {"group_id": videos[i], "score": float(row[i])}
+                for i in np.lexsort((ids, -row))[:depth]
+            ]
+            for row in maxima
+        )
+
     def _candidate_scores(
         self,
         query_vectors: Sequence[np.ndarray],
         batch_id: str,
         lexical_video_order: Sequence[str] = (),
         eligible_videos: set[str] | None = None,
+        *,
+        snapshot: tuple[np.ndarray | PagedVectors, Mapping[str, slice]] | None = None,
+        frame_scores: np.ndarray | None = None,
     ) -> tuple[dict[str, float], tuple[dict[str, Any], ...]]:
         if isinstance(query_vectors, np.ndarray):
             if query_vectors.ndim != 2:
@@ -643,10 +1051,15 @@ class TRAKEPipeline:
             for vector in variants:
                 flattened.append(vector)
                 prompt_indices.append(prompt_index)
-        worker_count = min(self.grouped_search_workers, len(flattened))
-        with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            # executor.map preserves prompt order even when requests complete out of order.
-            grouped_results = tuple(executor.map(retrieve, flattened))
+        if snapshot is not None:
+            grouped_results = self._snapshot_groups(
+                np.stack(flattened), *snapshot, self.candidate_depth, frame_scores
+            )
+        else:
+            worker_count = min(self.grouped_search_workers, len(flattened))
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                # executor.map preserves prompt order even when requests complete out of order.
+                grouped_results = tuple(executor.map(retrieve, flattened))
         for prompt_index, groups in zip(prompt_indices, grouped_results, strict=True):
             for video_id, score in self._group_scores(groups).items():
                 per_prompt[prompt_index][video_id] = max(
@@ -960,42 +1373,12 @@ class TRAKEPipeline:
         encoder: TextEncoder,
         request: TRAKEQueryRequest,
     ) -> tuple[tuple[np.ndarray, ...], tuple[QueryProcessing, ...]]:
-        texts = (request.global_description, *(stage.description for stage in request.stages))
-        overrides = (
-            request.global_description_en,
-            *(stage.description_en for stage in request.stages),
+        query_sets, processings = encode_trake_prompts(
+            encoder,
+            request,
+            channel_name=self.channel_name,
+            adapter=self.query_adapter or QueryTextAdapter(),
         )
-        constraints = (
-            request.global_entity_constraints,
-            *(stage.entity_constraints for stage in request.stages),
-        )
-        processings: list[QueryProcessing] = []
-        variants_by_prompt: list[tuple[QueryVariant, ...]] = []
-        adapter = self.query_adapter or QueryTextAdapter()
-        for prompt_index, (text, override, entity_constraints) in enumerate(
-            zip(texts, overrides, constraints, strict=True)
-        ):
-            processing = adapter.prepare(
-                text,
-                language_hint=request.query_language,
-                english_override=override,
-                entity_constraints=entity_constraints,
-                prompt_index=prompt_index,
-            )
-            variants = adapter.dense_variants(self.channel_name, processing)
-            if not variants:
-                raise RuntimeError("translation_unavailable")
-            processings.append(processing)
-            variants_by_prompt.append(variants)
-
-        flattened = [variant.text for variants in variants_by_prompt for variant in variants]
-        matrix = _normalized_matrix(encoder.encode_text(flattened), name="query embeddings")
-        query_sets: list[np.ndarray] = []
-        cursor = 0
-        for variants in variants_by_prompt:
-            stop = cursor + len(variants)
-            query_sets.append(matrix[cursor:stop])
-            cursor = stop
         global_processing = processings[0]
         all_entities = [
             entity
@@ -1022,11 +1405,11 @@ class TRAKEPipeline:
                     "policy": "+".join(
                         global_processing.policies.get(self.channel_name, ("identity",))
                     ),
-                    "variant_count": sum(len(value) for value in variants_by_prompt),
+                    "variant_count": sum(len(value) for value in query_sets),
                 }
             },
         }
-        return tuple(query_sets), tuple(processings)
+        return query_sets, processings
 
     @staticmethod
     def _payload_int(payload: Mapping[str, Any], name: str) -> int | None:
@@ -1183,6 +1566,7 @@ class TRAKEPipeline:
         *,
         default_batch_id: str | None = None,
         channel_statuses: Mapping[str, Mapping[str, Any]] | None = None,
+        _span_budget: _SpanBudget | None = None,
     ) -> TRAKEResponse:
         """Run grouped retrieval, exact-vector scoring, and strict temporal DP."""
 
@@ -1190,6 +1574,8 @@ class TRAKEPipeline:
             request = TRAKEQueryRequest.model_validate(request)
         encoder, store = self._dependencies()
         batch_id = request.resolve_batch(default_batch_id)
+        if request.occurrences_per_video > 1 and batch_id not in VBS_BATCHES:
+            raise ValueError("multiple occurrences are supported for VBS batches only")
         query_sets, processings = self._query_embeddings(encoder, request)
         dimension = query_sets[0].shape[1]
         if any(query_set.shape[1] != dimension for query_set in query_sets):
@@ -1219,11 +1605,21 @@ class TRAKEPipeline:
             diagnostics = dict(self.last_query_processing)
             diagnostics["required_entity_status"] = "required_entity_evidence_unavailable"
             self.last_query_processing = diagnostics
+        # Keep both stages on the same revision. The cache stores variant scores
+        # in prompt order, so new span/occurrence choices always run their own DP.
+        snapshot = None
+        frame_scores = None
+        if exact_batch is not None and batch_id in VBS_BATCHES and request.max_span_ms is not None:
+            snapshot = (exact_batch.vectors, exact_batch.video_slices)
+            if isinstance(exact_batch.vectors, PagedVectors):
+                frame_scores = exact_batch.vectors.score_frames(np.concatenate(query_sets))
         stage_a, seed_points = self._candidate_scores(
             query_sets,
             batch_id,
             lexical_video_order,
             eligible_videos,
+            snapshot=snapshot,
+            frame_scores=frame_scores,
         )
         frames_by_video = (
             {}
@@ -1236,63 +1632,8 @@ class TRAKEPipeline:
                 seed_points,
             )
         )
-        alignments: list[_RankedAlignment] = []
-
-        def append_alignment(
-            video_id: str,
-            stage_a_score: float,
-            source_frames: np.ndarray,
-            timestamps_ms: np.ndarray,
-            stage_similarities: np.ndarray,
-            global_score: float,
-            shot_ids: Sequence[str | None] | None = None,
-        ) -> None:
-            if (
-                source_frames.ndim != 1
-                or timestamps_ms.ndim != 1
-                or source_frames.shape != timestamps_ms.shape
-                or np.any(source_frames < 0)
-                or np.any(timestamps_ms < 0)
-                or np.any(np.diff(source_frames) <= 0)
-                or np.any(np.diff(timestamps_ms) <= 0)
-            ):
-                # A malformed canonical mapping must isolate only its video;
-                # it must never escape as a public non-monotonic alignment.
-                return
-            alignment = strict_monotonic_alignment(
-                stage_similarities,
-                source_frames,
-                timestamps_ms=timestamps_ms,
-                shot_ids=shot_ids,
-                max_gap_ms=self.max_stage_gap_ms,
-                gap_penalty_per_second=self.temporal_gap_penalty_per_second,
-                shot_boundary_penalty=self.shot_boundary_penalty,
-            )
-            if alignment is None:
-                return
-            positions, mean_stage_score = alignment
-            selected_scores = tuple(
-                float(stage_similarities[index, position])
-                for index, position in enumerate(positions)
-            )
-            final_score = self.global_weight * global_score + (
-                1.0 - self.global_weight
-            ) * mean_stage_score
-            alignments.append(
-                _RankedAlignment(
-                    video_id=video_id,
-                    source_frame_indices=tuple(
-                        int(source_frames[position]) for position in positions
-                    ),
-                    timestamps_ms=tuple(
-                        int(timestamps_ms[position]) for position in positions
-                    ),
-                    similarities=selected_scores,
-                    stage_a_score=stage_a_score,
-                    final_score=final_score,
-                )
-            )
-
+        # Keep the same score views for a retry without fetching candidates again.
+        candidates: dict[str, _AlignmentInput] = {}
         if exact_batch is not None:
             exact_candidates: list[tuple[str, float, Any]] = []
             for video_id, stage_a_score in stage_a.items():
@@ -1301,23 +1642,25 @@ class TRAKEPipeline:
                     continue
                 exact_candidates.append((video_id, stage_a_score, trajectory))
             if exact_candidates:
-                # One large BLAS call is substantially faster than hundreds of
-                # tiny per-video multiplications while retaining every frame.
-                packed_vectors = np.concatenate(
-                    [item[2].vectors for item in exact_candidates], axis=0
-                )
-                packed_similarities = np.stack(
-                    [
-                        np.max(query_set @ packed_vectors.T, axis=0)
-                        for query_set in query_sets
-                    ]
-                )
+                if frame_scores is not None:
+                    selected = np.concatenate(
+                        [frame_scores[:, exact_batch.video_slices[v]] for v, _, _ in exact_candidates],
+                        axis=1,
+                    )
+                    starts = np.cumsum([0, *(len(q) for q in query_sets[:-1])])
+                    packed_similarities = np.maximum.reduceat(selected, starts, axis=0)
+                else:
+                    packed_vectors = np.concatenate(
+                        [item[2].vectors for item in exact_candidates], axis=0
+                    )
+                    packed_similarities = np.stack(
+                        [np.max(q @ packed_vectors.T, axis=0) for q in query_sets]
+                    )
                 cursor = 0
                 for video_id, stage_a_score, trajectory in exact_candidates:
                     stop = cursor + len(trajectory)
                     similarities = packed_similarities[:, cursor:stop]
-                    append_alignment(
-                        video_id,
+                    candidates[video_id] = _AlignmentInput(
                         stage_a_score,
                         trajectory.source_frame_indices,
                         trajectory.timestamps_ms,
@@ -1344,8 +1687,7 @@ class TRAKEPipeline:
                 stage_similarities = np.stack(
                     [np.max(vectors @ matrix.T, axis=0) for vectors in stage_vectors]
                 )
-                append_alignment(
-                    video_id,
+                candidates[video_id] = _AlignmentInput(
                     stage_a_score,
                     source_frames,
                     timestamps_ms,
@@ -1353,6 +1695,101 @@ class TRAKEPipeline:
                     float(np.max(global_vectors @ matrix.T)),
                     tuple(frame.shot_id for frame in frames),
                 )
+
+        deadline = None
+        if request.max_span_ms is not None:
+            budget = _span_budget or _SpanBudget()
+            deadline = monotonic() + budget.remaining
+        try:
+            results = self._rank_candidates(request, batch_id, candidates, deadline)
+            if deadline is not None:
+                _check_deadline(deadline)
+                budget.remaining = max(0.0, deadline - monotonic())
+        except _SpanTimeout:
+            # Rerank the entire batch. Mixing scores from two different policies
+            # could promote late candidates over earlier span-constrained ones.
+            budget.remaining = 0.0
+            reason = "trake_span_deadline_unbounded"
+            self.last_channel_statuses["temporal_sequence"] = {
+                "state": "ready", "reason_code": reason,
+            }
+            self.last_query_processing["temporal_sequence"] = {
+                "mode": "unbounded", "reason_code": reason, "applied": False,
+            }
+            fallback = request.model_copy(update={"max_span_ms": None, "occurrences_per_video": 1})
+            results = self._rank_candidates(fallback, batch_id, candidates, None)
+        statuses = {name: dict(status) for name, status in (channel_statuses or {}).items()}
+        statuses.update(self.last_channel_statuses)
+        if self.channel_name not in statuses:
+            statuses[self.channel_name] = {"state": "ready", "attempted": True}
+        return TRAKEResponse(
+            query_id=request.query_id,
+            results=results,
+            channel_statuses=statuses,
+        )
+
+    def _rank_candidates(
+        self,
+        request: TRAKEQueryRequest,
+        batch_id: str,
+        candidates: dict[str, _AlignmentInput],
+        deadline: float | None,
+    ) -> tuple[TRAKEResponseItem, ...]:
+        alignments: list[_RankedAlignment] = []
+        for video_id, candidate in candidates.items():
+            _check_deadline(deadline)
+            source_frames = candidate.source_frames
+            timestamps_ms = candidate.timestamps_ms
+            stage_similarities = candidate.stage_similarities
+            if (
+                source_frames.ndim != 1
+                or timestamps_ms.ndim != 1
+                or source_frames.shape != timestamps_ms.shape
+                or np.any(source_frames < 0)
+                or np.any(timestamps_ms < 0)
+                or np.any(np.diff(source_frames) <= 0)
+                or np.any(np.diff(timestamps_ms) <= 0)
+            ):
+                # A malformed canonical mapping must isolate only its video;
+                # it must never escape as a public non-monotonic alignment.
+                continue
+            alignment = strict_monotonic_alignment(
+                stage_similarities,
+                source_frames,
+                timestamps_ms=timestamps_ms,
+                shot_ids=candidate.shot_ids,
+                max_gap_ms=self.max_stage_gap_ms,
+                gap_penalty_per_second=self.temporal_gap_penalty_per_second,
+                shot_boundary_penalty=self.shot_boundary_penalty,
+                max_span_ms=request.max_span_ms,
+                deadline=deadline,
+            )
+            if alignment is None:
+                continue
+            positions, mean_stage_score = alignment
+            selected_scores = tuple(
+                float(stage_similarities[index, position])
+                for index, position in enumerate(positions)
+            )
+            final_score = self.global_weight * candidate.global_score + (
+                1.0 - self.global_weight
+            ) * mean_stage_score
+            alignments.append(
+                _RankedAlignment(
+                    video_id=video_id,
+                    primary=alignment,
+                    source_frame_indices=tuple(
+                        int(source_frames[position]) for position in positions
+                    ),
+                    timestamps_ms=tuple(
+                        int(timestamps_ms[position]) for position in positions
+                    ),
+                    similarities=selected_scores,
+                    stage_a_score=candidate.stage_a_score,
+                    final_score=final_score,
+                )
+            )
+
         alignments.sort(
             key=lambda item: (
                 -item.final_score,
@@ -1361,6 +1798,36 @@ class TRAKEPipeline:
                 item.video_id,
             )
         )
+
+        def alternatives(item: _RankedAlignment) -> tuple[tuple[TRAKEStageMatch, ...], ...]:
+            if request.occurrences_per_video == 1 or request.max_span_ms is None:
+                return ()
+            _, frames, times, scores, _, shots = candidates[item.video_id]
+            occurrences = distinct_sequences(
+                scores,
+                times,
+                max_span_ms=request.max_span_ms,
+                limit=request.occurrences_per_video,
+                source_frame_indices=frames,
+                shot_ids=shots,
+                max_gap_ms=self.max_stage_gap_ms,
+                gap_penalty_per_second=self.temporal_gap_penalty_per_second,
+                shot_boundary_penalty=self.shot_boundary_penalty,
+                deadline=deadline,
+                _primary=item.primary,
+            )
+            return tuple(
+                tuple(
+                    TRAKEStageMatch(
+                        stage_index=i + 1,
+                        source_frame_idx=int(frames[pos]),
+                        timestamp_ms=int(times[pos]),
+                        similarity=max(-1.0, min(1.0, float(scores[i, pos]))),
+                    )
+                    for i, pos in enumerate(path)
+                )
+                for path, _ in occurrences[1:]
+            )
 
         results: list[TRAKEResponseItem] = []
         for rank, alignment in enumerate(alignments[: request.top_k], start=1):
@@ -1380,18 +1847,11 @@ class TRAKEPipeline:
                     batch_id=batch_id,
                     video_id=alignment.video_id,
                     stage_matches=matches,
+                    alternative_matches=alternatives(alignment),
                     confidence_score=confidence,
                 )
             )
-        statuses = {name: dict(status) for name, status in (channel_statuses or {}).items()}
-        statuses.update(self.last_channel_statuses)
-        if self.channel_name not in statuses:
-            statuses[self.channel_name] = {"state": "ready", "attempted": True}
-        return TRAKEResponse(
-            query_id=request.query_id,
-            results=tuple(results),
-            channel_statuses=statuses,
-        )
+        return tuple(results)
 
     def warm(self, batch_id: str) -> dict[str, Any]:
         """Warm the exact trajectory cache without loading it at construction."""
@@ -1448,6 +1908,8 @@ class TRAKEPipeline:
 
 __all__ = [
     "TRAKE_ALIGNMENT_VERSION",
+    "distinct_sequences",
+    "encode_trake_prompts",
     "TRAKEPipeline",
     "strict_monotonic_alignment",
 ]

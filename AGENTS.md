@@ -12,6 +12,8 @@ other. Models, datasets, and search indexes are prepared locally and are never p
 
 - Work from the repository root and inspect `git status` before and after changes. Existing
   edits may belong to another agent; do not discard or overwrite unrelated work.
+- Read `PROGRESS.md` at the start of a session to review current project state, active tasks,
+  and notes from previous agents, and update it before handing off work.
 - Treat `Keyframes_L21.zip` and `Videos_L21_a.zip` as immutable. Their expected digests are in
   `checksums/archives.sha256`. Never rewrite, rename, recompress, or delete them.
 - Treat `data/`, `docker_data/`, `models/`, `outputs/`, and `logs/` as user-owned generated

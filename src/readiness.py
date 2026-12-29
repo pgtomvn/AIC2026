@@ -25,15 +25,17 @@ import requests
 from src import PROJECT_ROOT
 from src.assets import verify_asset_manifest
 from src.embedding.clip_encoder import CLIPEncoder
-from src.indexing.vector_store import batch_collection_name
+from src.indexing.vector_store import batch_collection_name, qdrant_for_batch
 from src.organizer_verification import (
     organizer_batch_verification_passed,
     organizer_verification_passed,
 )
+from src.retrieval.batch_scope import VBS_BATCHES, search_batches
 from src.retrieval.qa_media import CanonicalImageResolver
 from src.tooling.ffmpeg import verify_ffmpeg_manifest
 from src.utils.io_helpers import (
     configured_batch_id,
+    configured_media_roots,
     load_launch_identity,
     sanitize_launch_identity,
 )
@@ -548,7 +550,9 @@ class ReadinessService:
         self.launch_identity = sanitize_launch_identity(
             launch_identity or load_launch_identity(config)
         )
-        self.image_resolver = image_resolver or CanonicalImageResolver((project_root,))
+        self.image_resolver = image_resolver or CanonicalImageResolver(
+            configured_media_roots(config, project_root=project_root)
+        )
         readiness = config.get("readiness", {})
         self.cache_seconds = max(0.0, float(readiness.get("cache_seconds", 10)))
         self._cache: dict[tuple[str, str, str], tuple[float, ReadinessReport]] = {}
@@ -557,6 +561,69 @@ class ReadinessService:
             0.0, float(readiness.get("reasoning_cache_seconds", 2.0))
         )
         self._lock = threading.RLock()
+        self._vbs_lock = threading.Lock()
+        self._vbs_result: tuple[float, dict[str, Any]] | None = None
+        self._vbs_pending: threading.Event | None = None
+
+    def _vbs_state(self, deadline: float) -> str:
+        cfg = qdrant_for_batch(self.config["services"]["qdrant"], self.selected_batch_id)
+        headers = {"api-key": cfg["api_key"]} if cfg.get("api_key") else {}
+        state = "ready"
+        for batch in search_batches(self.config, self.selected_batch_id):
+            if time.monotonic() >= deadline:
+                return "unreachable"
+            collection = batch_collection_name(cfg["collections"]["native_frames"], batch)
+            response = self.http.request(
+                "GET", f"{cfg['url'].rstrip('/')}/collections/{collection}",
+                headers=headers, timeout=2, allow_redirects=False,
+            )
+            if response.status_code != 200:
+                return "unreachable"
+            info = response.json()["result"]
+            if info.get("optimizer_status") != "ok" or info.get("status") not in {"green", "yellow"}:
+                return "unreachable"
+            expected = self.config.get("models", {}).get("visual", {}).get("embedding_dim")
+            if expected and int(info["config"]["params"]["vectors"]["size"]) != int(expected):
+                return "unreachable"
+            if int(info["points_count"]) <= 0:
+                return "unreachable"
+            if info["status"] == "yellow":
+                state = "optimizing"
+        return state
+
+    def vbs_qdrant(self) -> dict[str, Any]:
+        """Share a bounded live probe across workflows, separate from the startup audit."""
+        start = time.monotonic()
+        deadline = start + 2
+        with self._vbs_lock:
+            if self._vbs_result is not None and self.clock() - self._vbs_result[0] < 5:
+                return dict(self._vbs_result[1])
+            pending = self._vbs_pending
+            if pending is None:
+                pending = self._vbs_pending = threading.Event()
+
+                def probe() -> None:
+                    try:
+                        state = self._vbs_state(deadline)
+                    except Exception:
+                        state = "unreachable"
+                    with self._vbs_lock:
+                        if time.monotonic() <= deadline:
+                            self._vbs_result = self.clock(), {
+                                "state": state, "latency_ms": round((time.monotonic() - start) * 1000, 2),
+                            }
+                        self._vbs_pending = None
+                        pending.set()
+
+                threading.Thread(target=probe, name="vbs-health", daemon=True).start()
+        # Requests' socket timeout alone does not bound a slow response body.
+        pending.wait(max(0, deadline - time.monotonic() - 0.025))
+        with self._vbs_lock:
+            if self._vbs_result is None or self.clock() - self._vbs_result[0] >= 5:
+                self._vbs_result = self.clock(), {
+                    "state": "unreachable", "latency_ms": round((time.monotonic() - start) * 1000, 2),
+                }
+            return dict(self._vbs_result[1])
 
     def invalidate(self) -> None:
         """Forget cached snapshots after ingestion or index activation."""
@@ -564,6 +631,8 @@ class ReadinessService:
         with self._lock:
             self._cache.clear()
             self._reasoning_cache.clear()
+        with self._vbs_lock:
+            self._vbs_result = None
 
     def refresh_reasoning(
         self, report: ReadinessReport, *, force: bool = False
@@ -1035,7 +1104,7 @@ class ReadinessService:
     ) -> ChannelReadiness:
         collection_key, model_key = _QDRANT_CHANNELS[name]
         services = self.config.get("services", {})
-        qdrant = services.get("qdrant", {})
+        qdrant = qdrant_for_batch(services.get("qdrant", {}), batch_id)
         models = self.config.get("models", {})
         model = models.get(model_key, {})
         profile = str(self.config.get("profile", "laptop"))
@@ -1098,11 +1167,16 @@ class ReadinessService:
                     expected_dimension=int(expected_dimension),
                 )
             if result.get("status") != "green" or result.get("optimizer_status") != "ok":
+                optimizing = (
+                    name == "visual" and batch_id in VBS_BATCHES
+                    and result.get("status") == "yellow"
+                    and result.get("optimizer_status") == "ok"
+                )
                 return ChannelReadiness(
                     name,
                     applicability,
                     ChannelState.INCOMPATIBLE_INDEX,
-                    "collection_not_green",
+                    "collection_optimizing" if optimizing else "collection_not_green",
                     "wait_for_index_optimization",
                     resource_name=collection,
                     expected_dimension=dimension,

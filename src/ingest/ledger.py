@@ -196,6 +196,41 @@ CREATE TABLE IF NOT EXISTS retrieval_generations (
 """
 
 
+# ASR receipts share the video key so T-32 can join stages after visual import.
+# Older Whisper imports used the normal reference URI. Only exclude legacy rows
+# with positive ASR evidence, no visual digest and no other stage of any state.
+_VISUAL_MEMBER = """
+    NOT (
+        v.active = 0 AND v.source_sha256 IS NULL
+        AND (v.batch_id = 'vbs-v3c' OR v.batch_id GLOB 'vbs-v3c-*')
+        AND (
+            v.source_uri = 'whisper://' || v.batch_id || '/' || v.video_id
+            OR (
+                v.source_uri = 'reference://' || v.batch_id || '/' || v.video_id
+                AND v.state = 'processing'
+                AND EXISTS (
+                    SELECT 1 FROM stages s
+                    WHERE s.batch_id = v.batch_id AND s.video_id = v.video_id
+                      AND s.stage_name IN ('vbs_asr', 'vbs_asr_meili')
+                      AND s.fingerprint GLOB 'vbs-whisper-srt-v1:*'
+                )
+            )
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM stages s
+            WHERE s.batch_id = v.batch_id AND s.video_id = v.video_id
+              AND s.stage_name NOT IN ('vbs_asr', 'vbs_asr_meili')
+        )
+    )
+"""
+_ACTIVATION_COUNTS = f"""
+    SELECT b.state AS batch_state, COUNT(v.video_id) AS total,
+        COALESCE(SUM(v.active), 0) AS active
+    FROM batches b LEFT JOIN videos v ON v.batch_id = b.batch_id AND {_VISUAL_MEMBER}
+    WHERE b.batch_id = ? GROUP BY b.batch_id
+"""
+
+
 class JobLedger:
     """Explicitly initialized SQLite state for resumable per-video jobs.
 
@@ -278,6 +313,26 @@ class JobLedger:
                 (batch_id, competition, source_label, timestamp, timestamp),
             )
 
+    def register_vbs_transcript(self, batch_id: str, video_id: str) -> None:
+        """Provide a V3C Whisper receipt key without registering visual work."""
+        if not (
+            (batch_id == "vbs-v3c" or batch_id.startswith("vbs-v3c-"))
+            and len(video_id) == 5
+            and video_id.isascii()
+            and video_id.isdigit()
+        ):
+            raise ValueError("Expected a V3C transcript key")
+        timestamp = self._timestamp(None)
+        with self._transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO videos(batch_id, video_id, source_uri, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(batch_id, video_id) DO NOTHING
+                """,
+                (batch_id, video_id, f"whisper://{batch_id}/{video_id}", timestamp, timestamp),
+            )
+
     def register_video(
         self,
         batch_id: str,
@@ -295,7 +350,7 @@ class JobLedger:
         with self._transaction() as connection:
             existing = connection.execute(
                 """
-                SELECT source_sha256 FROM videos
+                SELECT source_sha256, active FROM videos
                 WHERE batch_id = ? AND video_id = ?
                 """,
                 (batch_id, video_id),
@@ -309,9 +364,9 @@ class JobLedger:
                 raise LedgerError(
                     f"Video {batch_id}/{video_id} was registered with a different source digest"
                 )
-            if existing is None:
-                # Adding work to a previously complete batch must immediately
-                # revoke export readiness until the new video is activated.
+            if existing is None or (not existing["active"] and existing["source_sha256"] is None):
+                # Newly added visual work includes promotion of a transcript-only key.
+                # Revoke readiness within the same transaction as registration.
                 connection.execute(
                     """
                     UPDATE batches SET state = 'registered', activated_at = NULL,
@@ -443,11 +498,14 @@ class JobLedger:
         *,
         now: float | None = None,
         allow_reprocess: bool = False,
+        transcript_only: bool = False,
     ) -> StageTransition:
         """Start or retry a stage; repeated running/completed calls are no-ops."""
 
         if not stage_name.strip() or not fingerprint.strip():
             raise ValueError("stage_name and fingerprint must be non-empty")
+        if transcript_only and stage_name not in {"vbs_asr", "vbs_asr_meili"}:
+            raise ValueError("Only Whisper stages may preserve visual state")
         timestamp = self._timestamp(now)
         with self._transaction() as connection:
             row = connection.execute(
@@ -513,13 +571,14 @@ class JobLedger:
                     """,
                     (batch_id, video_id, stage_name, fingerprint, timestamp, timestamp),
                 )
-            connection.execute(
-                """
-                UPDATE videos SET state = 'processing', last_error = NULL, updated_at = ?
-                WHERE batch_id = ? AND video_id = ? AND active = 0
-                """,
-                (timestamp, batch_id, video_id),
-            )
+            if not transcript_only:
+                connection.execute(
+                    """
+                    UPDATE videos SET state = 'processing', last_error = NULL, updated_at = ?
+                    WHERE batch_id = ? AND video_id = ? AND active = 0
+                    """,
+                    (timestamp, batch_id, video_id),
+                )
             return StageTransition(True, StageState.RUNNING, attempts)
 
     def _finish_stage(
@@ -683,7 +742,8 @@ class JobLedger:
             raise ValueError("required artifact counts must be non-negative")
         with self._transaction() as connection:
             video = connection.execute(
-                "SELECT active FROM videos WHERE batch_id = ? AND video_id = ?",
+                f"SELECT active FROM videos v "
+                f"WHERE batch_id = ? AND video_id = ? AND {_VISUAL_MEMBER}",
                 (batch_id, video_id),
             ).fetchone()
             if video is None:
@@ -763,21 +823,32 @@ class JobLedger:
             )
             return bool(row["active"])
 
+    def suspend_missing_vectors(self, batch_id: str, videos: Iterable[str]) -> None:
+        """Revoke known missing members together, before rebuilding the first video."""
+        ids = set(videos)
+        if not ids:
+            return
+        timestamp = self._timestamp(None)
+        with self._transaction() as connection:
+            changed = connection.executemany(
+                """UPDATE videos SET active=0, state='failed', activated_at=NULL,
+                   last_error='Qdrant points missing', updated_at=?
+                   WHERE batch_id=? AND video_id=? AND active=1""",
+                ((timestamp, batch_id, vid) for vid in ids),
+            )
+            if changed.rowcount:
+                connection.execute(
+                    """UPDATE batches SET state='registered', activated_at=NULL, updated_at=?
+                       WHERE batch_id=? AND state='active'""",
+                    (timestamp, batch_id),
+                )
+
     def activate_batch(self, batch_id: str, *, now: float | None = None) -> bool:
-        """Activate a batch only after every registered video is active."""
+        """Activate a batch only after every registered visual video is active."""
 
         timestamp = self._timestamp(now)
         with self._transaction() as connection:
-            row = connection.execute(
-                """
-                SELECT b.state AS batch_state,
-                    COUNT(v.video_id) AS total,
-                    COALESCE(SUM(v.active), 0) AS active
-                FROM batches b LEFT JOIN videos v ON v.batch_id = b.batch_id
-                WHERE b.batch_id = ? GROUP BY b.batch_id
-                """,
-                (batch_id,),
-            ).fetchone()
+            row = connection.execute(_ACTIVATION_COUNTS, (batch_id,)).fetchone()
             if row is None:
                 raise LedgerError(f"Unknown batch {batch_id!r}")
             if row["batch_state"] == "active":
@@ -803,16 +874,7 @@ class JobLedger:
 
         timestamp = self._timestamp(now)
         with self._transaction() as connection:
-            row = connection.execute(
-                """
-                SELECT b.state AS batch_state,
-                    COUNT(v.video_id) AS total,
-                    COALESCE(SUM(v.active), 0) AS active
-                FROM batches b LEFT JOIN videos v ON v.batch_id = b.batch_id
-                WHERE b.batch_id = ? GROUP BY b.batch_id
-                """,
-                (batch_id,),
-            ).fetchone()
+            row = connection.execute(_ACTIVATION_COUNTS, (batch_id,)).fetchone()
             if row is None:
                 raise LedgerError(f"Unknown batch {batch_id!r}")
             if row["batch_state"] == "active":
@@ -827,6 +889,22 @@ class JobLedger:
                 (timestamp, timestamp, batch_id),
             )
             return True
+
+    def restore_legacy_whisper_batch(self, batch_id: str) -> bool:
+        """Retry activation only for a batch blocked by old Whisper registrations."""
+        with closing(self._connection()) as connection:
+            legacy = connection.execute(
+                f"""
+                SELECT 1 FROM videos v JOIN batches b ON b.batch_id = v.batch_id
+                WHERE v.batch_id = ? AND v.state = 'processing' AND b.state <> 'active'
+                  AND v.source_uri = 'reference://' || v.batch_id || '/' || v.video_id
+                  AND NOT ({_VISUAL_MEMBER})
+                LIMIT 1
+                """,
+                (batch_id,),
+            ).fetchone()
+        # Retest the full visual membership atomically, including concurrent additions.
+        return legacy is not None and self.activate_batch_if_ready(batch_id)
 
     def is_batch_active(self, batch_id: str) -> bool:
         """Return the persisted activation state for a known batch."""
@@ -924,15 +1002,16 @@ class JobLedger:
             ).fetchone()
         return None if row is None else dict(row)
 
-    def list_video_ids(self, batch_id: str) -> tuple[str, ...]:
-        """List registered videos without exposing their source URIs."""
+    def list_video_ids(self, batch_id: str, *, active_only: bool = False) -> tuple[str, ...]:
+        """List registered visual videos without exposing their source URIs."""
 
         if not batch_id.strip():
             raise ValueError("batch_id must be non-empty")
         with closing(self._connection()) as connection:
             rows = connection.execute(
-                "SELECT video_id FROM videos WHERE batch_id = ? ORDER BY video_id",
-                (batch_id,),
+                f"SELECT video_id FROM videos v "
+                f"WHERE batch_id = ? AND (? = 0 OR active = 1) AND {_VISUAL_MEMBER} ORDER BY video_id",
+                (batch_id, int(active_only)),
             ).fetchall()
         return tuple(str(row["video_id"]) for row in rows)
 
@@ -940,23 +1019,34 @@ class JobLedger:
         self,
         batch_id: str,
         stage_name: str,
+        *,
+        video_ids: Iterable[str] | None = None,
     ) -> tuple[dict[str, Any], ...]:
-        """Return sanitized stage progress for readiness/checkpoint projections."""
+        """Return sanitized progress, optionally restricted to specific video IDs."""
 
         if not batch_id.strip() or not stage_name.strip():
             raise ValueError("batch_id and stage_name must be non-empty")
+        if isinstance(video_ids, (str, bytes)):
+            raise ValueError("video_ids must be a collection of video IDs")
+        wanted = None if video_ids is None else set(video_ids)
+        if wanted is not None and not wanted:
+            return ()
+        sql = """
+            SELECT video_id, state, attempts, fingerprint, started_at,
+                   completed_at, error, updated_at
+            FROM stages
+            WHERE batch_id = ? AND stage_name = ?
+        """
+        params = [batch_id, stage_name]
         with closing(self._connection()) as connection:
-            rows = connection.execute(
-                """
-                SELECT video_id, state, attempts, fingerprint, started_at,
-                       completed_at, error, updated_at
-                FROM stages
-                WHERE batch_id = ? AND stage_name = ?
-                ORDER BY video_id
-                """,
-                (batch_id, stage_name),
-            ).fetchall()
-        return tuple(dict(row) for row in rows)
+            if wanted is not None:
+                limit = connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+                if len(wanted) + len(params) <= limit:
+                    sql += " AND video_id IN (" + ",".join("?" for _ in wanted) + ")"
+                    params.extend(wanted)
+            rows = connection.execute(sql + " ORDER BY video_id", params)
+            # Beyond the SQLite bind limit, filter the original ordered scan in memory.
+            return tuple(dict(row) for row in rows if wanted is None or row["video_id"] in wanted)
 
     def recover_interrupted(
         self,
@@ -1038,12 +1128,12 @@ class JobLedger:
             if exists is None:
                 raise LedgerError(f"Unknown batch {batch_id!r}")
             videos = connection.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS total,
                     COALESCE(SUM(active), 0) AS active,
                     COALESCE(SUM(state = 'failed'), 0) AS failed,
                     COALESCE(SUM(state = 'processing'), 0) AS processing
-                FROM videos WHERE batch_id = ?
+                FROM videos v WHERE batch_id = ? AND {_VISUAL_MEMBER}
                 """,
                 (batch_id,),
             ).fetchone()

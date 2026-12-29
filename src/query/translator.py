@@ -276,10 +276,11 @@ def _translation_worker_main(connection: Any, config: dict[str, Any]) -> None:
                 for group, value in zip(output_groups, decoded, strict=True):
                     if str(value).strip():
                         grouped[group].append(str(value).strip())
-                output = " ".join(" ".join(values) for values in grouped if values).strip()
+                segments = [" ".join(values) for values in grouped]
+                output = " ".join(segments).strip()
                 if not output:
                     raise ValueError("translator produced an empty result")
-                connection.send({"ok": True, "source": source, "text": output})
+                connection.send({"ok": True, "source": source, "text": output, "segments": segments})
             except Exception as error:
                 connection.send({"ok": False, "code": type(error).__name__})
     except (EOFError, OSError):
@@ -299,6 +300,19 @@ def accent_fold(text: str) -> str:
     return value.replace("đ", "d").replace("Đ", "D").casefold()
 
 
+# Require a phrase for ambiguous short cues ("co", "gai", "mu", etc.).
+# These are detection cues only. Rewriting the query can change its meaning.
+_VIETNAMESE_PHRASE = re.compile(
+    r"\b(?:co gai|chang trai|phu nu|be gai|be trai|cau be|tre em|mot nhom|"
+    r"mot con|doi mu|deo kinh|di bo|ao khoac|ao so mi|mac ao|xe dap|xe may|"
+    r"ngoai troi|bau troi|bai bien|ben trai|ben phai|ben canh|dong chu)\b"
+)
+_ENGLISH_CUES = frozenset("a an the is are of on in with wearing and at by from to".split())
+# "an", "to", "in" and "on" are also Vietnamese syllables, so they prove nothing next to a phrase.
+_STRONG_ENGLISH_CUES = _ENGLISH_CUES - {"a", "an", "in", "on", "to"}
+_DISTINCTIVE_MARKS = _VIETNAMESE_MARKED - set("áàéèíìóòúùý")
+
+
 def detect_query_language(text: str, hint: LanguageHint = "auto") -> str:
     """Detect Vietnamese/English deterministically; return ``unknown`` otherwise."""
 
@@ -312,9 +326,19 @@ def detect_query_language(text: str, hint: LanguageHint = "auto") -> str:
     # visual query through translation.
     primary = primary_query_text(normalized) or normalized
     lowered = primary.casefold()
+    tokens = tuple(token.casefold() for token in _TOKEN.findall(lowered))
+    if _VIETNAMESE_PHRASE.search(lowered) and not _STRONG_ENGLISH_CUES.intersection(tokens):
+        return "vi"
+    # Shared accents in loanwords and short homographs (tin, mat, do, ...)
+    # are weak evidence in an otherwise English sentence.
+    if (sum(token in _ENGLISH_CUES for token in tokens) >= 2
+            and not any(c in _DISTINCTIVE_MARKS for c in lowered)
+            and not any(t in {"nguoi", "chiec", "duoi", "duoc", "khong"} for t in tokens)):
+        return "en"
     if any(character in _VIETNAMESE_MARKED for character in lowered):
         return "vi"
-    tokens = tuple(token.casefold() for token in _TOKEN.findall(lowered))
+    if _VIETNAMESE_PHRASE.search(lowered):
+        return "vi"
     if sum(token in _VIETNAMESE_WORDS for token in tokens) >= 2:
         return "vi"
     if all(ord(character) < 128 for character in primary):
@@ -519,7 +543,7 @@ class OfflineVietnameseTranslator:
     def fingerprint(self) -> str:
         value = json.dumps(
             {
-                "version": "query-translation-v4",
+                "version": "query-translation-v5-protected-spans",
                 "source_framing": "tokenizer-special-tokens-per-chunk-v1",
                 "sentence_packing": False,
                 "model": self.model_name,
@@ -714,10 +738,35 @@ class OfflineVietnameseTranslator:
             self._stop_worker_unlocked()
 
     def _translate_supervised(self, text: str) -> tuple[str, str]:
-        chunks = split_translation_text(
-            text, maximum_chars=self.sentence_max_chars, pack_sentences=False
-        )
+        # Marian can translate or drop opaque placeholders. Keep them outside
+        # the tokenizer and translate all intervening spans in ONE worker call.
+        pieces = re.split(r"(__AIC_ENTITY_\d+__)", text)
+        if len(pieces) == 1:
+            chunks = split_translation_text(
+                text, maximum_chars=self.sentence_max_chars, pack_sentences=False
+            )
+        else:
+            slots: list[str | int] = []
+            spans: list[str] = []
+            for index, piece in enumerate(pieces):
+                if index % 2 or not any(char.isalpha() for char in piece):
+                    slots.append(piece)
+                else:
+                    for part in split_translation_text(
+                        piece, maximum_chars=self.sentence_max_chars, pack_sentences=False
+                    ):
+                        slots.append(len(spans))
+                        spans.append(part)
+            if not spans:
+                raise ValueError("no translatable text outside entities")
+            chunks = tuple(spans)
         result = self._worker_request("translate", chunks, timeout=self.request_timeout_seconds)
+        if len(pieces) > 1:
+            segments = result["segments"]
+            if len(segments) != len(chunks) or not all(segments):
+                raise ValueError("incomplete translation")
+            restored = " ".join(segments[v] if isinstance(v, int) else v for v in slots)
+            return normalize_query_text(restored), str(result.get("source", "ct2"))
         return normalize_query_text(str(result["text"])), str(result.get("source", "ct2"))
 
     def _translate_transformers(self, text: str) -> str:

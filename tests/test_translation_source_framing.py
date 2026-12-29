@@ -103,6 +103,23 @@ def test_v3_cache_is_not_reused_or_deleted_and_v4_memory_disk_hits_work(tmp_path
         assert db.execute("SELECT english_text FROM query_translations WHERE cache_key=?", (old_key,)).fetchone()[0] == "paper bag " * 20
 
 
+def test_entity_markers_bypass_tokenizer_in_one_request(tmp_path):
+    instance = translator(tmp_path)
+    received = []
+
+    def worker(command, chunks, *, timeout):
+        received.append((command, chunks))
+        return {"segments": ["A sign says", "on the door"], "source": "ct2"}
+
+    instance._worker_request = worker
+    text, source = instance._translate_supervised("Biển ghi __AIC_ENTITY_000__ trên cửa")
+    assert received == [("translate", ("Biển ghi", "trên cửa"))]
+    assert text == "A sign says __AIC_ENTITY_000__ on the door"
+    assert source == "ct2"
+    with pytest.raises(ValueError, match="incomplete translation"):
+        instance._translate_supervised("Biển ghi __AIC_ENTITY_000__")
+
+
 def test_manual_english_is_not_rewritten_or_deduplicated(tmp_path):
     instance = translator(tmp_path)
     text = "Go go go!"

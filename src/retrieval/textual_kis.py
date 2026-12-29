@@ -5,26 +5,32 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import threading
 import time
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import dataclass, field, replace
 from inspect import Parameter, signature
 from typing import Any
 
 import numpy as np
 
-from src.embedding.text_chunks import encode_query_mean
+from src.embedding.text_chunks import encode_query_mean, normalized_mean
 from src.query.entity_extractor import fold_entity_text
 from src.query.translator import QueryProcessing, QueryTextAdapter, QueryVariant
+from src.retrieval.batch_scope import VBS_BATCHES
 from src.retrieval.candidate_rescue import (
     CandidateRescueConfig,
     run_candidate_rescue,
 )
+from src.retrieval.frame_trace import FrameTrace
 from src.retrieval.fusion import (
     ChannelRanking,
     FrameIdentity,
+    VideoIdentity,
     aggregate_temporal_windows,
     canonical_key,
     diversify,
@@ -40,7 +46,9 @@ from src.retrieval.ocr_quality import (
 from src.retrieval.query_plan import QueryPlan, build_query_plan
 from src.retrieval.temporal_router import parse_english_steps, release_allowed
 from src.retrieval.temporal_sequence import score_sequence
+from src.retrieval.v3c_scene_tail import revisit as revisit_v3c
 from src.retrieval.video_local import VideoLocalConfig, score_video_local
+from src.search_timing import timed
 
 
 @dataclass(frozen=True)
@@ -64,6 +72,18 @@ class LexicalChannel:
     store: Any
     weight: float = 0.8
     depth: int = 200
+
+
+@dataclass
+class _LexicalRead:
+    """Raw service output. Resolve frames and update diagnostics on the request thread."""
+
+    available: bool = False
+    variants: list[QueryVariant] = field(default_factory=list)
+    exact_phrases: dict[str, str] = field(default_factory=dict)
+    results: list[list[dict[str, Any]]] = field(default_factory=list)
+    error: Exception | None = None
+    elapsed: float = 0.0
 
 
 FrameResolver = Callable[[dict[str, Any]], dict[str, Any] | None]
@@ -384,6 +404,10 @@ class TextualKISPipeline:
                 ),
             },
         }
+        if self.interactive.get("v3c_scene_tail") is True:
+            payload["v3c_scene_tail"] = (
+                2 if self.interactive.get("v3c_moment_recovery") is True else 1
+            )
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
@@ -516,9 +540,13 @@ class TextualKISPipeline:
         return payload if isinstance(payload, Mapping) else result
 
     @classmethod
-    def _result_video_id(cls, result: Mapping[str, Any]) -> str | None:
-        value = cls._result_source(result).get("video_id")
-        return value if isinstance(value, str) and value else None
+    def _result_video_id(cls, result: Mapping[str, Any]) -> VideoIdentity | None:
+        source = cls._result_source(result)
+        value = source.get("video_id")
+        if not isinstance(value, str) or not value:
+            return None
+        batch = source.get("batch_id", result.get("batch_id"))
+        return (batch, value) if isinstance(batch, str) and batch.startswith("vbs-") else value
 
     @staticmethod
     def _verification_requested(processing: QueryProcessing) -> bool:
@@ -532,7 +560,7 @@ class TextualKISPipeline:
     ) -> None:
         if channel_name.casefold() not in _VISUAL_DENSE_CHANNELS:
             return
-        allowed: set[tuple[str, int]] = getattr(
+        allowed: set[FrameIdentity] = getattr(
             self._execution_state, "allowed_dense_frame_zero", set()
         )
         for result in results:
@@ -544,10 +572,10 @@ class TextualKISPipeline:
                 continue
             for resolved in self._resolve_results((result,)):
                 try:
-                    key = canonical_key(resolved)
+                    key = frame_identity_key(resolved)
                 except ValueError:
                     continue
-                if key[1] == 0:
+                if canonical_key(resolved)[1] == 0:
                     allowed.add(key)
         self._execution_state.allowed_dense_frame_zero = allowed
 
@@ -555,7 +583,7 @@ class TextualKISPipeline:
         self,
         rankings: Sequence[ChannelRanking],
     ) -> list[ChannelRanking]:
-        allowed: set[tuple[str, int]] = getattr(
+        allowed: set[FrameIdentity] = getattr(
             self._execution_state, "allowed_dense_frame_zero", set()
         )
         filtered: list[ChannelRanking] = []
@@ -563,10 +591,10 @@ class TextualKISPipeline:
             results: list[dict[str, Any]] = []
             for result in ranking.results:
                 try:
-                    key = canonical_key(result)
+                    key = frame_identity_key(result)
                 except ValueError:
                     continue
-                if key[1] != 0 or key in allowed:
+                if canonical_key(result)[1] != 0 or key in allowed:
                     results.append(result)
             filtered.append(replace(ranking, results=tuple(results)))
         return filtered
@@ -575,7 +603,7 @@ class TextualKISPipeline:
         self,
         fused: Sequence[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        matched_videos: set[str] = getattr(
+        matched_videos: set[VideoIdentity] = getattr(
             self._execution_state, "metadata_boost_videos", set()
         )
         if not matched_videos:
@@ -906,10 +934,10 @@ class TextualKISPipeline:
         decomposition = processing.decomposition
         if decomposition is None or not decomposition.named_entities:
             return list(results)
-        video_entities: dict[str, dict[str, dict[str, Any]]] = getattr(
+        video_entities: dict[VideoIdentity, dict[str, dict[str, Any]]] = getattr(
             self._execution_state, "video_entities", {}
         )
-        entity_videos: dict[str, set[str]] = getattr(
+        entity_videos: dict[str, set[VideoIdentity]] = getattr(
             self._execution_state, "entity_videos", {}
         )
         annotated: list[dict[str, Any]] = []
@@ -917,9 +945,7 @@ class TextualKISPipeline:
             result = dict(raw)
             texts = self._payload_text_values(result)
             matches: list[dict[str, Any]] = []
-            payload = result.get("payload")
-            source = payload if isinstance(payload, Mapping) else result
-            video_id = source.get("video_id")
+            video_id = self._result_video_id(result)
             for entity in decomposition.named_entities:
                 if any(
                     self._phrase_matches(text, term)
@@ -934,7 +960,7 @@ class TextualKISPipeline:
                         "channel": channel_name,
                     }
                     matches.append(match)
-                    if isinstance(video_id, str) and video_id:
+                    if video_id is not None:
                         entity_videos.setdefault(match["identity"], set()).add(video_id)
                         video_entities.setdefault(video_id, {}).setdefault(
                             match["identity"], match
@@ -958,7 +984,7 @@ class TextualKISPipeline:
 
         if not terms or not any(token in channel_name.casefold() for token in ("ocr", "asr")):
             return list(results)
-        exact_videos: set[str] = getattr(self._execution_state, "exact_ocr_videos", set())
+        exact_videos: set[VideoIdentity] = getattr(self._execution_state, "exact_ocr_videos", set())
         annotated: list[dict[str, Any]] = []
         for raw in results:
             result = dict(raw)
@@ -968,9 +994,8 @@ class TextualKISPipeline:
             )
             if matched:
                 payload = result.get("payload")
-                source = payload if isinstance(payload, Mapping) else result
-                video_id = source.get("video_id")
-                if isinstance(video_id, str) and video_id:
+                video_id = self._result_video_id(result)
+                if video_id is not None:
                     exact_videos.add(video_id)
                 result["exact_text_matches"] = list(matched)
                 if isinstance(payload, Mapping):
@@ -990,15 +1015,15 @@ class TextualKISPipeline:
         decomposition = processing.decomposition
         if decomposition is None:
             return list(fused)
-        exact_ocr_videos: set[str] = getattr(
+        exact_ocr_videos: set[VideoIdentity] = getattr(
             self._execution_state, "exact_ocr_videos", set()
         )
         if not decomposition.named_entities and not exact_ocr_videos:
             return list(fused)
-        entity_videos: dict[str, set[str]] = getattr(
+        entity_videos: dict[str, set[VideoIdentity]] = getattr(
             self._execution_state, "entity_videos", {}
         )
-        video_entities: dict[str, dict[str, dict[str, Any]]] = getattr(
+        video_entities: dict[VideoIdentity, dict[str, dict[str, Any]]] = getattr(
             self._execution_state, "video_entities", {}
         )
         required = tuple(
@@ -1007,7 +1032,7 @@ class TextualKISPipeline:
             if not entity.source.startswith("operator_")
         )
         lexical_ready = bool(getattr(self._execution_state, "entity_lexical_ready", False))
-        eligible: set[str] | None = None
+        eligible: set[VideoIdentity] | None = None
         if required:
             if lexical_ready:
                 sets = [set(entity_videos.get(identity, set())) for identity in required]
@@ -1033,7 +1058,7 @@ class TextualKISPipeline:
         )
         output: list[dict[str, Any]] = []
         for raw in fused:
-            video_id = str(raw.get("video_id", ""))
+            video_id = self._result_video_id(raw)
             if eligible is not None and video_id not in eligible:
                 continue
             matches = video_entities.get(video_id, {})
@@ -1173,7 +1198,7 @@ class TextualKISPipeline:
         if len(rankings) == 1:
             return list(rankings[0].results)
         if self.semantic_view_fusion in {"weighted_rrf", "rrf_consensus"}:
-            fused = weighted_rrf(rankings, k=k)
+            fused = timed("fusion", weighted_rrf, rankings, k=k)
             if self.semantic_view_fusion == "rrf_consensus" and self.semantic_consensus_alpha:
                 denominator = max(1, len(rankings) - 1)
                 for item in fused:
@@ -1196,7 +1221,7 @@ class TextualKISPipeline:
         # views is still retained for diagnostics and later calibration.
         by_key: dict[FrameIdentity, dict[str, Any]] = {}
         for ranking in rankings:
-            for item in weighted_rrf((ranking,), k=k):
+            for item in timed("fusion", weighted_rrf, (ranking,), k=k):
                 key = frame_identity_key(item)
                 previous = by_key.get(key)
                 if previous is None:
@@ -1227,12 +1252,16 @@ class TextualKISPipeline:
         self,
         stage: str,
         candidates: Sequence[Mapping[str, Any]],
+        frame_trace: FrameTrace | None = None,
     ) -> None:
+        if frame_trace is not None:
+            frame_trace.stage(stage, candidates)
         trace = dict(getattr(self._execution_state, "rank_trace", {}))
         rows: list[dict[str, Any]] = []
         for rank, item in enumerate(candidates[:20], start=1):
             try:
                 video_id, source_frame_idx = canonical_key(item)
+                key = frame_identity_key(item)
             except ValueError:
                 continue
             rows.append(
@@ -1241,9 +1270,9 @@ class TextualKISPipeline:
                     "video_id": video_id,
                     "source_frame_idx": source_frame_idx,
                     **({
-                        "batch_id": "aic26-b2",
+                        "batch_id": self._result_source(item).get("batch_id"),
                         "keyframe_ordinal": self._result_source(item).get("keyframe_ordinal"),
-                    } if self._result_source(item).get("batch_id") == "aic26-b2" else {}),
+                    } if len(key) == 3 else {}),
                     "score": round(float(item.get("score", 0.0)), 12),
                     "channel_ranks": dict(item.get("channel_ranks", {})),
                     "semantic_view_ranks": {
@@ -1263,6 +1292,60 @@ class TextualKISPipeline:
         self._execution_state.rank_trace = trace
 
 
+    def _read_lexical(
+        self,
+        channel: LexicalChannel,
+        processing: QueryProcessing,
+        plan: QueryPlan,
+        tier1_depth: int | None,
+        lexical_filter: str | None,
+    ) -> _LexicalRead:
+        read = _LexicalRead()
+        started = time.monotonic()
+        try:
+            is_available = getattr(channel.store, "is_available", None)
+            if callable(is_available) and not timed("lexical", is_available, lexical_filter):
+                return read
+            read.available = True
+            asr_channel = "asr" in channel.name.casefold()
+            variants = list(
+                self.query_adapter.lexical_variants(channel.name, processing)
+            )
+            if asr_channel:
+                variants = self._asr_variants(variants, plan)
+            if any(token in channel.name.casefold() for token in ("ocr", "asr")):
+                variants = self._with_temporal_variants(variants, plan)
+            exact_phrase_by_variant: dict[str, str] = {}
+            if "ocr" in channel.name.casefold() or asr_channel:
+                exact_phrases: list[str] = []
+                seen_phrases: set[str] = set()
+                for phrase in plan.quoted_text:
+                    if not phrase or not phrase.strip() or phrase in seen_phrases:
+                        continue
+                    seen_phrases.add(phrase)
+                    exact_phrases.append(phrase)
+                    if len(exact_phrases) == 16:
+                        break
+                for index, phrase in enumerate(exact_phrases, start=1):
+                    prefix = "exact_asr" if asr_channel else "exact_ocr"
+                    name = f"{prefix}_{index}"
+                    exact_phrase_by_variant[name] = phrase
+                    variants.append(
+                        QueryVariant(name, self._exact_ocr_query(phrase))
+                    )
+            read.variants = variants
+            read.exact_phrases = exact_phrase_by_variant
+            read.results = self._search_lexical_variants(
+                channel.store,
+                variants,
+                top_k=max(channel.depth, tier1_depth or channel.depth),
+                filters=lexical_filter,
+            )
+        except Exception as error:
+            read.error = error
+        read.elapsed = time.monotonic() - started
+        return read
+
     def _collect_rankings(
         self,
         plan: QueryPlan,
@@ -1273,6 +1356,7 @@ class TextualKISPipeline:
         effective_k: int | None = None,
         verification_requested: bool = False,
         force_semantic_views: bool = False,
+        frame_trace: FrameTrace | None = None,
     ) -> list[ChannelRanking]:
         vector_filter, lexical_filter = self._batch_filters(request)
         rankings: list[ChannelRanking] = []
@@ -1311,6 +1395,36 @@ class TextualKISPipeline:
             "max_weight": self.asr_max_weight,
         }
         self.last_query_processing = processing_value
+
+        # One serial I/O worker per automatic VBS search. Keep dense inference,
+        # fallback queries and all request-local state on the calling thread.
+        scope = (vector_filter or {}).get("batch_id", ())
+        pending: dict[int, Future[_LexicalRead]] = {}
+        if (
+            request_mode == "automatic"
+            and scope
+            and set(scope).issubset(VBS_BATCHES)
+            and self.dense_channels
+            and self.lexical_channels
+            and not self._request_value(request, "image_only", False)
+            and not query_vectors
+            and not force_semantic_views
+        ):
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kis-lexical")
+            try:
+                for index, lexical in enumerate(self.lexical_channels):
+                    if lexical.name == "objects" or (
+                        "asr" in lexical.name.casefold() and not asr_requested
+                    ):
+                        continue
+                    pending[index] = pool.submit(
+                        copy_context().run, self._read_lexical, lexical, processing,
+                        plan, tier1_depth, lexical_filter,
+                    )
+            finally:
+                # No more submissions. The futures are joined after the dense loop.
+                pool.shutdown(wait=False)
+
         for channel in self.dense_channels:
             channel_started = time.monotonic()
             if tuple(self._request_value(request, "batch_filters", ())) == ("aic26-b2",) and channel.name != "organizer_clip":
@@ -1330,7 +1444,7 @@ class TextualKISPipeline:
                 continue
             try:
                 is_available = getattr(channel.store, "is_available", None)
-                if callable(is_available) and not is_available(vector_filter):
+                if callable(is_available) and not timed("qdrant", is_available, vector_filter):
                     self.last_channel_statuses[channel.name] = {
                         "state": "not_provisioned",
                         "reason_code": "no_compatible_points",
@@ -1344,7 +1458,7 @@ class TextualKISPipeline:
                             "reason_code": "coverage_contract_unavailable",
                         }
                         continue
-                    point_count = int(count_method(vector_filter))
+                    point_count = int(timed("qdrant", count_method, vector_filter))
                     if point_count != channel.expected_count:
                         self.last_channel_statuses[channel.name] = {
                             "state": "not_provisioned",
@@ -1372,14 +1486,12 @@ class TextualKISPipeline:
                             value for value in variants if value.semantic_role in {None, "global"}
                         ]
                         variants = global_variants[:1]
-                    elif self.semantic_view_fusion == "mean_vector" and not force_semantic_views and variants:
-                        # Early fusion: one search with the normalized mean of all view
-                        # embeddings, the query that feedback refinement starts from.
-                        view_mean = self._normalized_vector(np.stack([
-                            encode_query_mean(channel.encoder, value.text) for value in variants
-                        ]).mean(axis=0))
-                        variants = [QueryVariant("view_mean", variants[0].text, variants[0].locale)]
-                    if channel.name == "visual" and view_mean is None:
+                    early_fusion = (
+                        self.semantic_view_fusion == "mean_vector"
+                        and not force_semantic_views
+                        and bool(variants)
+                    )
+                    if channel.name == "visual" and not early_fusion:
                         variants = self._with_temporal_variants(variants, plan)
                     if not variants:
                         self.last_channel_statuses[channel.name] = {
@@ -1390,21 +1502,47 @@ class TextualKISPipeline:
                         continue
                     encoded_variants: list[tuple[str, np.ndarray]] = []
                     variant_diagnostics: list[dict[str, Any]] = []
-                    for variant in variants:
-                        diagnostic_encoder = getattr(
-                            channel.encoder,
-                            "encode_text_with_diagnostics",
-                            None,
+                    diagnostic_encoder = getattr(channel.encoder, "encode_text_with_diagnostics", None)
+                    batches = (vector_filter or {}).get("batch_id", ())
+                    grouped = None
+                    if (
+                        channel.name == "visual"
+                        and request_mode == "automatic"
+                        and batches
+                        and all(batch in VBS_BATCHES for batch in batches)
+                        and getattr(channel.encoder, "vbs_query_enabled", False) is True
+                    ):
+                        grouped = timed(
+                            "encode", channel.encoder.encode_query_variants,
+                            tuple(variant.text for variant in variants),
                         )
+                        if len(grouped) != len(variants):
+                            raise ValueError("wrong number of encoded query variants")
+                    if early_fusion:
+                        # Normalize each variant's chunk mean before averaging the views.
+                        means = (
+                            [timed("encode", normalized_mean, rows) for rows, _ in grouped]
+                            if grouped is not None
+                            else [
+                                timed("encode", encode_query_mean, channel.encoder, value.text)
+                                for value in variants
+                            ]
+                        )
+                        view_mean = self._normalized_vector(np.stack(means).mean(axis=0))
+                        variants = [QueryVariant("view_mean", variants[0].text, variants[0].locale)]
+                    for position, variant in enumerate(variants):
                         if view_mean is not None:
                             encoded = view_mean
-                        elif callable(diagnostic_encoder):
-                            encoded, diagnostic_value = diagnostic_encoder(variant.text)
+                        elif grouped is not None or callable(diagnostic_encoder):
+                            encoded, diagnostic_value = (
+                                grouped[position] if grouped is not None
+                                else timed("encode", diagnostic_encoder, variant.text)
+                            )
                             to_dict = getattr(diagnostic_value, "to_dict", None)
                             if callable(to_dict):
                                 variant_diagnostics.append(dict(to_dict()))
                         else:
-                            encoded = channel.encoder.encode_text(variant.text)
+                            encoded = timed("encode", channel.encoder.encode_text, variant.text)
                         encoded_variants.append(
                             (variant.name, np.asarray(encoded, dtype=np.float32))
                         )
@@ -1438,7 +1576,8 @@ class TextualKISPipeline:
                     if vectors.ndim != 2 or vectors.shape[0] < 1:
                         raise ValueError("query encoder must return a non-empty vector matrix")
                     for index, vector in enumerate(vectors):
-                        results = channel.store.search(
+                        results = timed(
+                            "qdrant", channel.store.search,
                             self._normalized_vector(vector),
                             top_k=max(channel.depth, tier1_depth or channel.depth),
                             filters=vector_filter,
@@ -1487,7 +1626,7 @@ class TextualKISPipeline:
                         role_results = (
                             list(role_chunks[0].results)
                             if len(role_chunks) == 1
-                            else weighted_rrf(role_chunks, k=effective_k)
+                            else timed("fusion", weighted_rrf, role_chunks, k=effective_k)
                         )
                         resolved_role_results = tuple(
                             self._resolve_results(role_results)
@@ -1546,7 +1685,8 @@ class TextualKISPipeline:
                 self.last_channel_errors[channel.name] = str(error)
                 self.last_channel_statuses[channel.name] = self._failure_status(error)
 
-        for channel in self.lexical_channels:
+        prefetched = {index: future.result() for index, future in pending.items()}
+        for channel_index, channel in enumerate(self.lexical_channels):
             if self._request_value(request, "image_only", False):
                 continue
             batches = tuple(self._request_value(request, "batch_filters", ()))
@@ -1577,47 +1717,25 @@ class TextualKISPipeline:
                 }
                 continue
             try:
-                is_available = getattr(channel.store, "is_available", None)
-                if callable(is_available) and not is_available(lexical_filter):
+                read = prefetched.get(channel_index) or self._read_lexical(
+                    channel, processing, plan, tier1_depth, lexical_filter
+                )
+                if read.available:
+                    self._execution_state.entity_lexical_ready = True
+                if read.error is not None:
+                    raise read.error
+                if not read.available:
                     self.last_channel_statuses[channel.name] = {
                         "state": "not_provisioned",
                         "reason_code": "no_compatible_documents",
                     }
                     continue
-                self._execution_state.entity_lexical_ready = True
-                variants = list(
-                    self.query_adapter.lexical_variants(channel.name, processing)
-                )
-                if asr_channel:
-                    variants = self._asr_variants(variants, plan)
-                if any(token in channel.name.casefold() for token in ("ocr", "asr")):
-                    variants = self._with_temporal_variants(variants, plan)
-                exact_phrase_by_variant: dict[str, str] = {}
-                if "ocr" in channel.name.casefold() or asr_channel:
-                    exact_phrases: list[str] = []
-                    seen_phrases: set[str] = set()
-                    for phrase in plan.quoted_text:
-                        if not phrase or not phrase.strip() or phrase in seen_phrases:
-                            continue
-                        seen_phrases.add(phrase)
-                        exact_phrases.append(phrase)
-                        if len(exact_phrases) == 16:
-                            break
-                    for index, phrase in enumerate(exact_phrases, start=1):
-                        prefix = "exact_asr" if asr_channel else "exact_ocr"
-                        name = f"{prefix}_{index}"
-                        exact_phrase_by_variant[name] = phrase
-                        variants.append(
-                            QueryVariant(name, self._exact_ocr_query(phrase))
-                        )
+                channel_started = time.monotonic() - read.elapsed
+                variants = read.variants
+                exact_phrase_by_variant = read.exact_phrases
                 metadata_channel = "metadata" in channel.name.casefold()
                 variant_rankings: list[ChannelRanking] = []
-                variant_results = self._search_lexical_variants(
-                    channel.store,
-                    variants,
-                    top_k=max(channel.depth, tier1_depth or channel.depth),
-                    filters=lexical_filter,
-                )
+                variant_results = read.results
                 for variant, initial_results in zip(variants, variant_results, strict=True):
                     results = initial_results
                     if (
@@ -1663,7 +1781,7 @@ class TextualKISPipeline:
                                 verified_results.append(result)
                         results = verified_results
                     if metadata_channel:
-                        matched_videos: set[str] = getattr(
+                        matched_videos: set[VideoIdentity] = getattr(
                             self._execution_state, "metadata_boost_videos", set()
                         )
                         matched_videos.update(
@@ -1686,10 +1804,35 @@ class TextualKISPipeline:
                             ),
                         )
                     )
+                # V3C transcripts can be in English. Preserve all original
+                # speech/alias hits and exact quotes before trying a translation.
+                asr_english = False
+                scope = (vector_filter or {}).get("batch_id", ())
+                translation = processing.translation
+                if (
+                    asr_channel and "vbs-v3c" in scope and all(b in VBS_BATCHES for b in scope)
+                    and not plan.quoted_text and not any(row.results for row in variant_rankings)
+                    and translation.translation_applied and translation.english_text
+                    and all(v.text.casefold() != translation.english_text.casefold() for v in variants)
+                ):
+                    fallback = QueryVariant("asr_english", translation.english_text, "eng")
+                    fallback_hits = self._search_lexical(
+                        channel.store, fallback, top_k=max(channel.depth, tier1_depth or channel.depth),
+                        filters=lexical_filter,
+                    )
+                    fallback_hits = self._annotate_entity_matches(fallback_hits, processing, channel.name)
+                    variants.append(fallback)
+                    variant_rankings.append(
+                        ChannelRanking(f"{channel.name}:asr_english", self._resolve_results(fallback_hits), 1.0)
+                    )
+                    asr_english = True
+                    diagnostics = dict(self.last_query_processing)
+                    diagnostics["asr_gate"] = {**diagnostics["asr_gate"], "query_text_source": "vi_then_en"}
+                    self.last_query_processing = diagnostics
                 results = (
                     list(variant_rankings[0].results)
                     if len(variant_rankings) == 1
-                    else weighted_rrf(variant_rankings, k=effective_k)
+                    else timed("fusion", weighted_rrf, variant_rankings, k=effective_k)
                     if variant_rankings
                     else []
                 )
@@ -1743,14 +1886,14 @@ class TextualKISPipeline:
                     "reason_code": "query_completed",
                     "query_variant_count": len(variants),
                     "translation_applied": (
-                        False
+                        asr_english
                         if asr_channel
                         else processing.translation.translation_applied
                     ),
                     **(
                         {
                             "query_text_source": (
-                                "original_vi"
+                                "vi_then_en" if asr_english else "original_vi"
                                 if processing.translation.detected_language == "vi"
                                 else "original_query"
                             )
@@ -1777,6 +1920,8 @@ class TextualKISPipeline:
             except Exception as error:
                 self.last_channel_errors[channel.name] = str(error)
                 self.last_channel_statuses[channel.name] = self._failure_status(error)
+        if frame_trace is not None:
+            frame_trace.retrieved(rankings)
         return self._filter_frame_zero_rankings(rankings)
 
     def _run_candidate_rescue(
@@ -1832,7 +1977,7 @@ class TextualKISPipeline:
                     for branch in outcome.rankings
                 ]
                 rankings = [*rankings, *resolved]
-                fused = weighted_rrf(rankings, k=effective_k)
+                fused = timed("fusion", weighted_rrf, rankings, k=effective_k)
             self.last_channel_statuses["candidate_rescue"] = {
                 "state": "ready",
                 "reason_code": "query_completed",
@@ -1939,7 +2084,7 @@ class TextualKISPipeline:
                         tuple(self._resolve_results(results)),
                         self.video_local.weight,
                     )
-                    fused = weighted_rrf([*rankings, branch], k=effective_k)
+                    fused = timed("fusion", weighted_rrf, [*rankings, branch], k=effective_k)
                 self.last_channel_statuses["video_local"] = {
                     "state": "ready",
                     "reason_code": diagnostics.get("reason_code", "query_completed"),
@@ -2059,7 +2204,8 @@ class TextualKISPipeline:
         if callable(search_many) and variants:
             try:
                 return list(
-                    search_many(
+                    timed(
+                        "lexical", search_many,
                         tuple(
                             (variant.text, (variant.locale,) if variant.locale else None)
                             for variant in variants
@@ -2098,7 +2244,7 @@ class TextualKISPipeline:
         kwargs: dict[str, Any] = {"top_k": top_k, "filters": filters}
         if variant.locale and (supports_kwargs or "locales" in names):
             kwargs["locales"] = (variant.locale,)
-        return store.search(variant.text, **kwargs)
+        return timed("lexical", store.search, variant.text, **kwargs)
 
     def _run_advanced_reranker(
         self,
@@ -2216,9 +2362,12 @@ class TextualKISPipeline:
         query_vectors: Mapping[str, np.ndarray] | None = None,
         refine_raw: bool = True,
         advanced_rerank: bool = True,
+        frame_trace: FrameTrace | None = None,
     ) -> list[dict[str, Any]]:
-        """Execute hybrid retrieval and return canonical ranked frame hits."""
+        """Return canonical hits. A fresh FrameTrace captures all ranks offline."""
 
+        if frame_trace is not None and frame_trace.frames:
+            raise ValueError("use a fresh FrameTrace for each search")
         batches = tuple(self._request_value(query, "batch_filters", ()))
         if len(batches) > 1 and "aic25-b1-reference" in batches:
             from src.retrieval.batch_scope import merge_rankings, validate_scope
@@ -2228,8 +2377,14 @@ class TextualKISPipeline:
             for batch in validate_scope(batches):
                 scoped = ({**query, "batch_filters": (batch,)} if isinstance(query, Mapping)
                           else replace(query, batch_filters=(batch,)))
+                branch_trace = FrameTrace() if frame_trace is not None else None
                 rankings[batch] = self.search(scoped, limit=limit, query_vectors=query_vectors,
-                                             refine_raw=refine_raw, advanced_rerank=advanced_rerank)
+                                             refine_raw=refine_raw, advanced_rerank=advanced_rerank,
+                                             frame_trace=branch_trace)
+                if frame_trace is not None and branch_trace is not None:
+                    frame_trace.frames.update(branch_trace.frames)
+                    frame_trace.input_count += branch_trace.input_count
+                    frame_trace.policy = branch_trace.policy
                 diagnostics[batch] = dict(self.last_query_processing)
                 statuses.update({f"{batch}:{name}": dict(value)
                                  for name, value in self.last_channel_statuses.items()})
@@ -2240,7 +2395,10 @@ class TextualKISPipeline:
                 "result_counts": {batch: len(items) for batch, items in rankings.items()},
                 "processing": diagnostics,
             }}
-            return merge_rankings(rankings, limit=self.top_k if limit is None else limit)
+            merged = merge_rankings(rankings, limit=self.top_k if limit is None else limit)
+            if frame_trace is not None:
+                frame_trace.stage("batch_merge", merged)
+            return merged
 
         if self._request_value(query, "image_only", False) and not query_vectors:
             raise ValueError("image-only retrieval requires reference vectors through refine")
@@ -2250,7 +2408,8 @@ class TextualKISPipeline:
         self._execution_state.rank_trace = {}
         request_mode = str(self._request_value(query, "mode") or "automatic")
         b02_request = "aic26-b2" in self._request_value(query, "batch_filters", ())
-        if b02_request:
+        # A competition candidate must stay on the existing VBS keyframe grid.
+        if b02_request or any(batch in VBS_BATCHES for batch in batches):
             refine_raw = False
         set_request_mode = getattr(self.frame_resolver, "set_request_mode", None)
         if callable(set_request_mode):
@@ -2271,8 +2430,8 @@ class TextualKISPipeline:
             "experimental_cross_modal",
         }:
             raise ValueError("unsupported KIS precision profile")
-        plan = self._plan(query)
-        processing = self._prepare_query(query, plan)
+        plan = timed("prepare", self._plan, query)
+        processing = timed("prepare", self._prepare_query, query, plan)
         effective_k, _dense_share, _text_share = self._intent_rrf_policy(processing)
         verification_requested = self._verification_requested(processing)
         if b02_request:
@@ -2290,6 +2449,7 @@ class TextualKISPipeline:
             processing=processing,
             effective_k=effective_k,
             verification_requested=verification_requested,
+            frame_trace=frame_trace,
         )
         rankings, effective_k, effective_weights = self._apply_adaptive_weights(
             rankings,
@@ -2304,35 +2464,47 @@ class TextualKISPipeline:
             name: round(weight, 6) for name, weight in sorted(effective_weights.items())
         }
         self.last_query_processing = processing_value
-        fused = weighted_rrf(rankings, k=effective_k)
+        fused = timed("fusion", weighted_rrf, rankings, k=effective_k)
+        if frame_trace is not None:
+            frame_trace.fusion(rankings, effective_k)
+            frame_trace.stage("rrf", fused)
         if not b02_request:
             fused, rankings = self._run_candidate_rescue(
                 fused, rankings, query, effective_k=effective_k,
             )
+            if frame_trace is not None:
+                frame_trace.stage("candidate_rescue", fused)
             fused = self._run_video_local(
                 fused, rankings, query, effective_k=effective_k,
             )
         sequence_hits = [] if b02_request else self._sequence_branch(query, plan, fused)
-        self._trace_stage("tier1_fusion", fused)
+        self._trace_stage("tier1_fusion", fused, frame_trace)
         fused = self._apply_metadata_video_boost(fused)
-        self._trace_stage("metadata", fused)
+        self._trace_stage("metadata", fused, frame_trace)
         if self.reranker is not None and fused:
             fused = self.reranker.rerank(plan.original_text, fused, top_k=len(fused))
+            if frame_trace is not None:
+                frame_trace.stage("reranker", fused)
 
         if self.temporal_windows_ms and fused and not sequence_hits and not b02_request:
             by_key: dict[FrameIdentity, dict[str, Any]] = {}
             for window_ms in self.temporal_windows_ms:
-                for item in aggregate_temporal_windows(fused, window_ms=window_ms):
+                for item in timed("temporal", aggregate_temporal_windows, fused, window_ms=window_ms):
                     item = dict(item)
                     item["window_size_ms"] = window_ms
                     key = frame_identity_key(item)
                     if key not in by_key or float(item["score"]) > float(by_key[key]["score"]):
                         by_key[key] = item
             fused = sorted(by_key.values(), key=lambda item: -float(item["score"]))
+            if frame_trace is not None:
+                frame_trace.stage("temporal_windows", fused)
 
         if not sequence_hits and not b02_request:
-            fused = self._rerank_temporal_evidence(fused, plan)
-        fused = self._apply_asr_temporal_bonus(
+            fused = timed("temporal", self._rerank_temporal_evidence, fused, plan)
+            if frame_trace is not None:
+                frame_trace.stage("temporal_evidence", fused)
+        fused = timed(
+            "temporal", self._apply_asr_temporal_bonus,
             fused,
             enabled=(
                 self.asr_enabled
@@ -2340,7 +2512,7 @@ class TextualKISPipeline:
                 and (plan.asr_intent or request_mode == "asr_only")
             ),
         )
-        self._trace_stage("asr_temporal", fused)
+        self._trace_stage("asr_temporal", fused, frame_trace)
         if plan.sequence_constraints:
             processing_value = dict(self.last_query_processing)
             processing_value["sequence_evidence"] = {
@@ -2360,19 +2532,20 @@ class TextualKISPipeline:
             self.last_query_processing = processing_value
 
         fused = self._apply_entity_policy(fused, rankings, processing, rrf_k=effective_k)
-        self._trace_stage("entity_policy", fused)
+        self._trace_stage("entity_policy", fused, frame_trace)
 
         # Constraint verification is an autonomous Tier-2 route.  The legacy
         # advanced_rerank flag only controls opt-in profile reranking; callers
         # cannot disable required verification for spatial/color/negative
         # constraints.  Transcript-only mode remains deliberately lexical.
         if verification_requested and request_mode != "asr_only":
-            fused = self._run_advanced_reranker(
+            fused = timed(
+                "verify", self._run_advanced_reranker,
                 processing,
                 list(fused),
                 precision_profile="automatic",
             )
-        self._trace_stage("tier2", fused)
+        self._trace_stage("tier2", fused, frame_trace)
 
         if refine_raw and self.raw_refiner is not None and fused and not sequence_hits:
             coarse_keys = {frame_identity_key(item) for item in fused[:20]}
@@ -2388,9 +2561,9 @@ class TextualKISPipeline:
             refinement_started = time.monotonic()
             try:
                 if raw_kwargs or "query_texts" in raw_names:
-                    refined = self.raw_refiner(plan, fused[:20], query_texts=visual_texts)
+                    refined = timed("raw_refine", self.raw_refiner, plan, fused[:20], query_texts=visual_texts)
                 else:
-                    refined = self.raw_refiner(plan, fused[:20])
+                    refined = timed("raw_refine", self.raw_refiner, plan, fused[:20])
                 refined_keys = {frame_identity_key(item) for item in refined}
                 replaced_keys = coarse_keys | refined_keys
                 fused = list(refined) + [
@@ -2416,11 +2589,11 @@ class TextualKISPipeline:
                     "latency_ms": round((time.monotonic() - refinement_started) * 1_000, 3),
                 }
 
-        self._trace_stage("raw_refinement", fused)
+        self._trace_stage("raw_refinement", fused, frame_trace)
         if sequence_hits:
             # Temporal score is local to its branch. No direct cosine/score addition.
             original_by_key = {frame_identity_key(hit): hit for hit in fused}
-            fused = weighted_rrf((
+            fused = timed("fusion", weighted_rrf, (
                 ChannelRanking("baseline", tuple(fused), 1.0),
                 ChannelRanking("temporal_sequence", tuple(sequence_hits), .6),
             ), k=effective_k)
@@ -2431,15 +2604,62 @@ class TextualKISPipeline:
                         value for value in hit["evidence"] if value.get("channel") == "temporal_sequence"
                     ] + list(original.get("evidence", ()))
                     hit["channel_ranks"] = {**original.get("channel_ranks", {}), **hit["channel_ranks"]}
-        diversified = diversify(
-            fused,
+            if frame_trace is not None:
+                frame_trace.stage("sequence_fusion", fused)
+        decisions: list[dict[str, Any]] | None = [] if frame_trace is not None else None
+        policy = dict(
             limit=requested_limit,
             min_separation_ms=self.min_separation_ms,
             early_cutoff=self.early_cutoff,
             early_per_video=self.early_per_video,
             late_per_video=self.late_per_video,
         )
-        self._trace_stage("diversity", diversified)
+        diversified = timed("diversify", diversify, fused, **policy, decisions=decisions)
+        if frame_trace is not None and decisions is not None:
+            frame_trace.policy = policy
+            frame_trace.diversity(fused, decisions)
+        self._trace_stage("diversity", diversified, frame_trace)
+        if (
+            self.interactive.get("v3c_scene_tail") is True
+            and "vbs-v3c" in batches and set(batches).issubset(VBS_BATCHES)
+            and requested_limit == 50 and len(diversified) == 50
+            and (self.early_cutoff, self.early_per_video, self.late_per_video) == (20, 2, 5)
+            and self.min_separation_ms <= 8_000
+            and request_mode == "automatic" and not query_vectors
+            and self._request_value(query, "temporal_mode") != "manual"
+            and not (sequence_hits or plan.quoted_text or plan.before or plan.after)
+            and not any(self._request_value(query, name) for name in (
+                "temporal_steps", "use_temporal_sequence", "entity_constraints",
+                "feedback_text", "reference_frame", "positive_frames", "negative_frames",
+            ))
+        ):
+            # Quota recovery uses only the post-verification list. Never inject
+            # an unseen transcript frame that would bypass Tier-2 verification.
+            repository = (
+                getattr(self.frame_resolver, "repository", None)
+                if self.asr_enabled and not verification_requested else None
+            )
+            recover = self.interactive.get("v3c_moment_recovery") is True
+            if recover and verification_requested:
+                constraints = processing.decomposition
+                recover = bool(
+                    constraints
+                    and not constraints.negation_constraints
+                    and not constraints.color_constraints
+                    and self.last_channel_statuses.get("advanced_rerank", {}).get("state") == "ready"
+                )
+            try:
+                diversified = timed(
+                    "diversify", revisit_v3c, plan.original_text, fused, diversified, repository,
+                    recover=recover, spatial=verification_requested,
+                )
+            except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+                self.last_channel_errors["scene_tail"] = type(exc).__name__
+                self.last_channel_statuses["scene_tail"] = {
+                    "state": "degraded", "reason_code": "scene_context_unavailable",
+                }
+            if frame_trace is not None:
+                frame_trace.stage("scene_tail", diversified)
         rank_trace = self.last_rank_trace
         tier1_ranks = {
             frame_identity_key(item): int(item["rank"])
@@ -2470,9 +2690,9 @@ class TextualKISPipeline:
                     "video_id": item["video_id"],
                     "source_frame_idx": item["source_frame_idx"],
                     **({
-                        "batch_id": "aic26-b2",
+                        "batch_id": item.get("batch_id"),
                         "keyframe_ordinal": item.get("keyframe_ordinal"),
-                    } if item.get("batch_id") == "aic26-b2" else {}),
+                    } if len(key) == 3 else {}),
                     "initial_rank": initial_rank,
                     "stage_ranks": ranks,
                     "stage_rank_delta": deltas,
@@ -2545,8 +2765,9 @@ class TextualKISPipeline:
                 variants = self.query_adapter.dense_variants(channel.name, processing)
                 if not variants:
                     raise ValueError("translation_unavailable")
-                return unit_vector(encode_query_mean(channel.encoder, variants[0].text))
-            hits, diagnostics = score_sequence(
+                return unit_vector(timed("encode", encode_query_mean, channel.encoder, variants[0].text))
+            hits, diagnostics = timed(
+                "temporal", score_sequence,
                 candidates, cache=self.temporal_trajectories, batch_id=batches[0],
                 step_vectors=[encode(step) for step in steps],
                 global_vector=encode(plan.original_text), target=target,
@@ -2655,7 +2876,7 @@ class TextualKISPipeline:
         if image_only and reference_key is None:
             raise ValueError("image-only requires a reference")
         plan = self._plan(query)
-        processing = self._prepare_query(query, plan)
+        processing = timed("prepare", self._prepare_query, query, plan)
         errors: dict[str, str] = {}
         vectors: dict[str, np.ndarray] = {}
         provider_parameters = signature(self.feedback_provider).parameters
@@ -2670,7 +2891,7 @@ class TextualKISPipeline:
                 if channel != "organizer_clip":
                     raise ValueError("B02 feedback is only compatible with Organizer CLIP")
                 kwargs["coordinate"] = "keyframe_ordinal"
-            return np.asarray(self.feedback_provider(channel, keys, **kwargs), dtype=np.float32)
+            return np.asarray(timed("qdrant", self.feedback_provider, channel, keys, **kwargs), dtype=np.float32)
         for channel in self.dense_channels:
             # Legacy names are visual aliases; semantic_text is never image-compatible.
             if channel.name not in _VISUAL_DENSE_CHANNELS | {"native", "organizer"}:
@@ -2689,7 +2910,7 @@ class TextualKISPipeline:
                 if not variants:
                     raise RuntimeError("translation is unavailable for this dense channel")
                 originals = np.stack(
-                    [encode_query_mean(channel.encoder, value.text) for value in variants]
+                    [timed("encode", encode_query_mean, channel.encoder, value.text) for value in variants]
                 )
                 original = self._normalized_vector(originals.mean(axis=0))
                 vectors[channel.name] = rocchio(
@@ -2717,7 +2938,7 @@ class TextualKISPipeline:
     ) -> list[dict[str, Any]]:
         """Compatibility wrapper around weighted RRF, never raw-score addition."""
 
-        return weighted_rrf(
+        return timed("fusion", weighted_rrf,
             (
                 ChannelRanking("visual", tuple(vector_results), self.vector_weight),
                 ChannelRanking("lexical", tuple(text_results), self.bm25_weight),

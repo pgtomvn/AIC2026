@@ -46,16 +46,19 @@ def canonical_key(result: Mapping[str, Any]) -> tuple[str, int]:
 
 
 def frame_identity_key(result: Mapping[str, Any]) -> FrameIdentity:
-    """Use B02 ordinal identity without changing the legacy frame key contract.
+    """Use batch-qualified identities for B02 and federated VBS searches.
 
     Organizer ``source_frame_idx`` is advisory for B02 traffic video and can
     repeat. B01 keeps its original ``(video_id, source_frame_idx)`` key.
+    VBS datasets may use the same video name in different collections.
     """
 
     video_id, source_frame_idx = canonical_key(result)
     payload = result.get("payload")
     source = payload if isinstance(payload, Mapping) else result
     batch_id = source.get("batch_id", result.get("batch_id"))
+    if isinstance(batch_id, str) and batch_id.startswith("vbs-"):
+        return batch_id, video_id, source_frame_idx
     if batch_id != _B02_BATCH_ID:
         return video_id, source_frame_idx
     ordinal = source.get("keyframe_ordinal", result.get("keyframe_ordinal"))
@@ -91,7 +94,7 @@ def _flatten(result: Mapping[str, Any]) -> dict[str, Any]:
     flattened["video_id"] = video_id
     flattened["source_frame_idx"] = source_frame_idx
     identity = frame_identity_key(result)
-    if len(identity) == 3:
+    if len(identity) == 3 and identity[0] == _B02_BATCH_ID:
         flattened["batch_id"] = identity[0]
         flattened["keyframe_ordinal"] = identity[2]
     flattened.pop("frame_id", None)
@@ -219,7 +222,7 @@ def aggregate_temporal_windows(
             # Keep each equal-time anchor as a distinct candidate rather than
             # repeatedly selecting only the highest-scoring image.
             same_time_collision = (
-                len(frame_identity_key(anchor)) == 3
+                anchor.get("batch_id") == _B02_BATCH_ID
                 and any(
                     int(item["timestamp_ms"]) == int(anchor["timestamp_ms"])
                     and frame_identity_key(item) != frame_identity_key(anchor)
@@ -273,19 +276,24 @@ def diversify(
     early_cutoff: int = 20,
     early_per_video: int = 2,
     late_per_video: int = 5,
+    decisions: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Apply temporal NMS, uniqueness, and rank-band per-video quotas."""
+    """Apply temporal NMS and quotas. Optional decisions follow input order."""
 
     selected: list[dict[str, Any]] = []
     seen: set[FrameIdentity] = set()
     per_video: dict[VideoIdentity, int] = defaultdict(int)
-    for candidate in candidates:
+    for position, candidate in enumerate(candidates, 1):
         key = frame_identity_key(candidate)
         if key in seen:
+            if decisions is not None:
+                decisions.append({"reason": "duplicate"})
             continue
         video_id = _video_identity(candidate)
         quota = early_per_video if len(selected) < early_cutoff else late_per_video
         if per_video[video_id] >= quota:
+            if decisions is not None:
+                decisions.append({"reason": "video_quota", "quota": quota})
             continue
         timestamp = candidate.get("timestamp_ms")
         shot = candidate.get("shot_id")
@@ -298,7 +306,7 @@ def diversify(
                 ):
                     continue
                 if (
-                    len(key) == 3
+                    len(key) == 3 and key[0] == _B02_BATCH_ID
                     and int(previous["timestamp_ms"]) == int(timestamp)
                     and frame_identity_key(previous) != key
                 ):
@@ -314,14 +322,25 @@ def diversify(
                     and abs(int(previous["timestamp_ms"]) - int(timestamp)) < min_separation_ms
                 ):
                     too_close = True
+                    if decisions is not None:
+                        decisions.append({
+                            "reason": "temporal_gap",
+                            "conflict_rank": previous["rank"],
+                            "gap_ms": abs(int(previous["timestamp_ms"]) - int(timestamp)),
+                            "minimum_ms": min_separation_ms,
+                        })
                     break
         if too_close:
             continue
         output = dict(candidate)
         output["rank"] = len(selected) + 1
         selected.append(output)
+        if decisions is not None:
+            decisions.append({"reason": "selected", "rank": output["rank"], "quota": quota})
         seen.add(key)
         per_video[video_id] += 1
         if len(selected) >= limit:
+            if decisions is not None:
+                decisions.extend({"reason": "limit"} for _ in range(position, len(candidates)))
             break
     return selected

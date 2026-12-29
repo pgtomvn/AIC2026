@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from types import SimpleNamespace
 
+import pytest
 from PIL import Image
 
 from src.warmup import WarmupService, safe_resource_snapshot
@@ -101,11 +102,74 @@ def test_b02_warmup_never_builds_legacy_object_or_trajectory_cache():
     assert snapshot["workflows"]["trake"]["reason_code"] == "batch_temporal_contract_unavailable"
 
 
+@pytest.mark.parametrize("status", ["ready", "blocked_dependency"])
+def test_vbs_visual_warms_available_translator_without_organizer_clip(status: str) -> None:
+    calls = []
+    visual = SimpleNamespace(name="visual", store=_Store(), encoder=_Encoder())
+    pipeline = _Pipeline(dense=[visual])
+    pipeline.query_adapter = SimpleNamespace(
+        translator=SimpleNamespace(warm=lambda: calls.append("warm"))
+    )
+
+    class VisualReadiness(_Readiness):
+        def check(self, *args, **kwargs):
+            report = super().check(*args, **kwargs)
+            report.checks = [SimpleNamespace(name="query_translation", state=status)]
+            return report
+
+    service = WarmupService(
+        pipeline=pipeline, readiness_service=VisualReadiness({"visual": "ready"}, ("visual",)),
+        batch_id="vbs-v3c", profile="laptop", resource_snapshot=lambda: {},
+    )
+    service.start()
+    snapshot = service.wait(5)
+    assert calls == (["warm"] if status == "ready" else [])
+    assert visual.encoder.calls == 1
+    assert snapshot["workflows"]["kis"]["usable"]
+
+
+def test_only_the_matching_batch_warms_a_shared_object_archive() -> None:
+    calls = []
+
+    def warm():
+        calls.append(1)
+        return {"archive_state": "ready"}
+
+    pipeline = _Pipeline()
+    pipeline.advanced_reranker = SimpleNamespace(
+        object_archive=SimpleNamespace(batch_id="vbs-mvk1", warmup=warm)
+    )
+    for batch in ("vbs-v3c", "vbs-mvk1", "vbs-mvk2"):
+        service = WarmupService(
+            pipeline=pipeline, readiness_service=_Readiness({}, ()),
+            batch_id=batch, profile="laptop", resource_snapshot=lambda: {},
+        )
+        service.start()
+        channels = service.wait(5)["channels"]
+        assert [row["state"] for row in channels if row["name"] == "object_evidence"] == (
+            ["ready"] if batch == "vbs-mvk1" else []
+        )
+    assert calls == [1]
+
+
 def test_resource_snapshot_reports_process_memory_without_optional_psutil() -> None:
     resources = safe_resource_snapshot()
 
     assert isinstance(resources["process_rss_bytes"], int)
     assert resources["process_rss_bytes"] > 0
+
+
+def test_visual_graph_warms_the_same_query_path_used_by_search() -> None:
+    groups = []
+    encoder = SimpleNamespace(vbs_query_cuda_graph=True, encode_query_variants=groups.append)
+    channel = SimpleNamespace(name="visual", encoder=encoder, store=_Store())
+    service = _service(
+        _Pipeline(dense=(channel,)),
+        _Readiness({"visual": "ready"}, ("visual",)),
+    )
+    service.start()
+    assert service.wait(5)["search_usable"] is True
+    assert groups == [[service.warm_query]]
 
 
 def test_warmup_is_single_flight_and_becomes_ready() -> None:
@@ -133,6 +197,46 @@ def test_warmup_is_single_flight_and_becomes_ready() -> None:
     assert service.readiness_report() is not None
     assert service.readiness_report().kis.required_channels == ("visual",)
     assert service.start() is False
+
+
+@pytest.mark.parametrize(
+    ("reason", "budget", "ready_after", "delays", "expected"),
+    [
+        ("collection_optimizing", 90, 2, [1, 2], "ready"),
+        ("collection_optimizing", 90, 99, [1, 2, 4, 5, 6], "failed"),
+        ("collection_optimizing", 2, 99, [1], "failed"),
+        ("collection_not_green", 90, 1, [], "failed"),
+    ],
+)
+def test_visual_warmup_rechecks_transient_optimization_only(
+    monkeypatch, reason, budget, ready_after, delays, expected
+) -> None:
+    sleeps: list[int] = []
+    calls: list[bool] = []
+    monkeypatch.setattr("src.warmup.time.sleep", sleeps.append)
+
+    class Optimizing(_Readiness):
+        def check(self, _batch_id: str, mode: str = "app", *, force: bool = False):
+            calls.append(force)
+            report = super().check(_batch_id, mode)
+            if len(calls) <= ready_after:
+                report.channels[0].state = "incompatible_index"
+                report.channels[0].reason_code = reason
+            return report
+
+    encoder = _Encoder()
+    channel = SimpleNamespace(name="visual", encoder=encoder, store=_Store())
+    service = WarmupService(
+        pipeline=_Pipeline(dense=(channel,)),
+        readiness_service=Optimizing({"visual": "ready"}, ("visual",)),
+        batch_id="vbs-v3c", profile="laptop", startup_budget_seconds=budget,
+        monotonic=lambda: float(sum(sleeps)), resource_snapshot=lambda: {},
+    )
+    assert service.start()
+    assert service.wait(5)["state"] == expected
+    assert sleeps == delays
+    assert calls == [False] + [True] * len(delays)
+    assert encoder.calls == int(expected == "ready")
 
 
 def test_unprovisioned_dense_encoder_is_skipped_but_lexical_path_is_usable() -> None:
@@ -311,6 +415,172 @@ def test_warmup_skips_unprovisioned_trake_trajectory() -> None:
     assert snapshot["state"] == "degraded"
     assert router.calls == 0
     assert all(not item["name"].startswith("trake_") for item in snapshot["channels"])
+
+
+@pytest.mark.parametrize(
+    "reason", ["collection_optimizing", "service_unavailable", "collection_not_green"]
+)
+def test_retry_failed_vbs_on_demand_after_cooldown(reason):
+    from fastapi import HTTPException
+
+    from src.api import _require_search_usable
+    from src.batch_warmup import BatchWarmup
+
+    clock = [0.0]
+    calls = []
+
+    class Recovering(_Readiness):
+        def check(self, batch_id, mode="app", *, force=False):
+            calls.append(force)
+            report = super().check(batch_id, mode)
+            if len(calls) == 1:
+                report.channels[0].state = (
+                    "service_unavailable"
+                    if reason == "service_unavailable"
+                    else "incompatible_index"
+                )
+                report.channels[0].reason_code = (
+                    "qdrant_unavailable" if reason == "service_unavailable" else reason
+                )
+            return report
+
+    batch = "vbs-v3c"
+    child = WarmupService(
+        pipeline=_Pipeline(
+            dense=[SimpleNamespace(name="visual", store=_Store(), encoder=_Encoder())],
+            lexical=[SimpleNamespace(name="metadata", store=_Store())],
+        ),
+        readiness_service=Recovering({"visual": "ready", "metadata": "ready"}, ("visual",)),
+        batch_id=batch,
+        profile="laptop",
+        monotonic=lambda: clock[0],
+        startup_budget_seconds=1,
+        resource_snapshot=lambda: {},
+    )
+    service = BatchWarmup({batch: child}, primary=batch)
+    context = SimpleNamespace(warmup=service, config={})
+    assert service.start()
+    failed = service.wait(2)
+    assert failed["state"] == "failed"
+    assert failed["workflows"]["kis"]["reason_code"] == reason
+    assert failed["reason_code"] == reason
+    clock[0] = 29.99
+    with pytest.raises(HTTPException):
+        _require_search_usable(context)
+    assert not service.start()
+    assert calls == [False]
+    clock[0] = 30
+    try:
+        _require_search_usable(context)
+    except HTTPException as exc:
+        assert exc.status_code == 503
+    expected = reason != "collection_not_green"
+    assert service.wait(2)["search_usable"] is expected
+    assert calls == ([False, True] if expected else [False])
+
+
+def test_failed_start_endpoint_can_retry_while_other_batch_is_building(tmp_path):
+    from src.api import create_app
+    from src.batch_warmup import BatchWarmup
+
+    now = [0]
+    blocked, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Probe(_Readiness):
+        def check(self, batch_id, mode="app", *, force=False):
+            report = super().check(batch_id, mode)
+            report.qa = report.kis
+            calls.append((batch_id, force))
+            if batch_id == "vbs-mvk2" and not force:
+                report.channels[0].state = "incompatible_index"
+                report.channels[0].reason_code = "collection_optimizing"
+            return report
+
+    def warm(batch):
+        blocked.set()
+        assert release.wait(5)
+        return {"state": "ready"}
+
+    services = {
+        b: WarmupService(
+            pipeline=_Pipeline(
+                dense=[SimpleNamespace(name="visual", encoder=_Encoder(), store=_Store())]
+            ),
+            readiness_service=Probe({"visual": "ready"}, ("visual",)),
+            batch_id=b,
+            profile="laptop",
+            resource_snapshot=lambda: {},
+            startup_budget_seconds=1,
+            monotonic=lambda: now[0],
+            trake_pipeline=SimpleNamespace(channel_for_batch=lambda _: "visual", warm=warm),
+        )
+        for b in ("vbs-v3c", "vbs-mvk1", "vbs-mvk2")
+    }
+    service = BatchWarmup(services, primary="vbs-v3c")
+    ctx = SimpleNamespace(
+        config={"competition": {"output_dir": str(tmp_path)}}, pipeline=_Pipeline(), warmup=service
+    )
+    start = next(
+        r.endpoint
+        for r in create_app(ctx).routes
+        if getattr(r, "path", "") == "/v1/runtime/warmup/start"
+    )
+    assert service.start()
+    try:
+        assert blocked.wait(2)
+        now[0] = 29
+        start()
+        assert len(calls) == 3
+        now[0] = 30
+        start()
+        assert service.wait(1, workflow="kis")["search_usable"]
+        assert service.wait(1, workflow="qa")["workflows"]["qa"]["usable"]
+        assert calls[-1] == ("vbs-mvk2", True)
+        assert len(calls) == 4
+    finally:
+        release.set()
+        service.wait(2)
+
+
+def test_four_kis_are_usable_before_first_trajectory_finishes():
+    from src.batch_warmup import BatchWarmup
+
+    blocked, release = threading.Event(), threading.Event()
+    batches = ("vbs-v3c", "vbs-mvk1", "vbs-mvk2", "vbs-lhe")
+    order = []
+
+    def warm(batch):
+        order.append(batch)
+        blocked.set()
+        assert release.wait(5)
+        return {"state": "ready"}
+
+    services = {
+        b: WarmupService(
+            pipeline=_Pipeline(
+                dense=[SimpleNamespace(name="visual", encoder=_Encoder(), store=_Store())]
+            ),
+            readiness_service=_Readiness({"visual": "ready"}, ("visual",)),
+            batch_id=b,
+            profile="laptop",
+            resource_snapshot=lambda: {},
+            trake_pipeline=SimpleNamespace(channel_for_batch=lambda _: "visual", warm=warm),
+        )
+        for b in batches
+    }
+    service = BatchWarmup(services, primary=batches[0])
+    assert service.start()
+    try:
+        assert blocked.wait(2)
+        assert service.snapshot()["workflows"]["kis"]["usable"]
+        assert not service.snapshot()["workflows"]["trake"]["usable"]
+        assert not service.start()
+    finally:
+        release.set()
+        final = service.wait(3)
+    assert order == list(batches)
+    assert final["fully_ready"]
 
 
 def test_kis_unlocks_before_trajectory_warmup_finishes() -> None:

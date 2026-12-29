@@ -9,10 +9,16 @@ from src.warmup import WarmupService
 
 
 def scoped_snapshot(snapshot: dict[str, Any], batches: tuple[str, ...]) -> dict[str, Any]:
-    """A ready single-batch filter remains usable if the other batch is down."""
+    """Exclude unavailable siblings outside the selected search scope."""
     children = snapshot.get("batches", {})
     if len(batches) == 1 and batches[0] in children:
         return dict(children[batches[0]])
+    if batches and set(batches) < set(children):
+        return BatchWarmup.combine(
+            {batch: children[batch] for batch in batches},
+            primary=batches[0],
+            warming=snapshot.get("state") == "warming",
+        )
     return snapshot
 
 
@@ -27,14 +33,27 @@ class BatchWarmup:
         self._thread: threading.Thread | None = None
         self._done = threading.Event()
         self._done.set()
+        self._kis_complete = threading.Event()
+        self._pending: list[tuple[WarmupService, threading.Event]] = []
 
     def start(self) -> bool:
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return False
-            if all(service.snapshot()["state"] in {"ready", "degraded"} for service in self.services.values()):
+            if not self._done.is_set():
+                if not self._kis_complete.is_set():
+                    return False
+                # Retry failed indexes without waiting for a sibling's trajectory build.
+                # Their trajectory work still runs serially behind the current build.
+                started = False
+                for service in self.services.values():
+                    gate = threading.Event()
+                    if service.can_start() and service.start(before_trake=gate):
+                        self._pending.append((service, gate))
+                        started = True
+                return started
+            if not any(service.can_start() for service in self.services.values()):
                 return False
             self._done.clear()
+            self._kis_complete.clear()
             self._thread = threading.Thread(target=self._run, name="aic-batch-warmup", daemon=True)
             self._thread.start()
             return True
@@ -42,21 +61,46 @@ class BatchWarmup:
     def _run(self) -> None:
         try:
             for service in self.services.values():
-                service.start()
+                gate = threading.Event()
+                if service.start(after_kis=self._kis_complete, before_trake=gate):
+                    if service.wait(workflow="kis")["state"] != "failed":
+                        self._pending.append((service, gate))
+            self._kis_complete.set()
+            while True:
+                with self._lock:
+                    if not self._pending:
+                        self._done.set()
+                        return
+                    service, gate = self._pending.pop(0)
+                gate.set()
                 service.wait()
-        finally:
-            self._done.set()
+        except Exception:
+            with self._lock:
+                self._kis_complete.set()
+                for _, gate in self._pending:
+                    gate.set()
+                self._pending.clear()
+                self._done.set()
+            raise
 
     def snapshot(self) -> dict[str, Any]:
         snapshots = {batch: service.snapshot() for batch, service in self.services.items()}
-        result = dict(snapshots[self.primary])
+        return self.combine(snapshots, primary=self.primary, warming=not self._done.is_set())
+
+    @staticmethod
+    def combine(
+        snapshots: dict[str, dict[str, Any]], *, primary: str, warming: bool
+    ) -> dict[str, Any]:
+        """Build a readiness summary for exactly the supplied batches."""
+        result = dict(snapshots[primary])
         workflows = {}
         for name in ("kis", "qa", "trake"):
             values = [item["workflows"][name] for item in snapshots.values()]
             usable = all(item.get("usable", False) for item in values)
+            failed = next((item for item in values if item.get("state") == "failed"), None)
             workflows[name] = {
-                "usable": usable, "state": "ready" if usable else "warming" if not self._done.is_set() else "unavailable",
-                "reason_code": "all_batches_ready" if usable else "batch_not_ready",
+                "usable": usable, "state": "ready" if usable else "failed" if failed else "warming" if warming else "unavailable",
+                "reason_code": "all_batches_ready" if usable else (failed or {}).get("reason_code", "batch_not_ready"),
                 "required_channels": [],
                 "unavailable_channels": [batch for batch, item in snapshots.items()
                                          if not item["workflows"][name].get("usable", False)],
@@ -64,11 +108,14 @@ class BatchWarmup:
         result.update(batches=snapshots, workflows=workflows,
                       search_usable=workflows["kis"]["usable"],
                       fully_ready=all(item["fully_ready"] for item in snapshots.values()),
-                      state="warming" if not self._done.is_set() else (
+                      state="warming" if warming else (
                           "ready" if all(item["fully_ready"] for item in snapshots.values()) else "degraded"))
         if all(item["state"] == "idle" for item in snapshots.values()):
             result["state"] = "idle"
-        if any(item["state"] == "evicted" for item in snapshots.values()) and self._done.is_set():
+        if workflows["kis"]["state"] == "failed":
+            result["state"] = "failed"
+            result["reason_code"] = workflows["kis"]["reason_code"]
+        if any(item["state"] == "evicted" for item in snapshots.values()) and not warming:
             result["state"] = "evicted"
         if result["state"] in {"idle", "evicted"}:
             for item in result["workflows"].values():

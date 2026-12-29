@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$video · Local frame review</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 16px auto; width: min(96%, 1160px); font: 15px/1.5 system-ui, sans-serif; color: #15352b; background: #f1f6f4 }
+h1 { font-size: 23px; letter-spacing: -.03em; margin: 0 }
+p { margin: 6px 0 14px }
+header { background: #f1f6f4; position: sticky; top: 0; z-index: 1; padding: 8px 0 }
+section { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: 8px }
+label { cursor: pointer; background: white; border: 2px solid #dbe6e1; padding: 6px; border-radius: 9px; scroll-margin-top: 130px }
+label:has(:checked) { background: #07553f; color: white; border-color: #07553f }
+label:has(:focus-visible) { outline: 3px solid #277dec }
+img { width: 100%; aspect-ratio: 4 / 3; display: block; object-fit: contain; background: #091614 }
+input { accent-color: #0a9368; margin-right: 7px }
+b, small { display: block; font-variant-numeric: tabular-nums }
+span { font-size: 13px }
+</style>
+</head>
+<body>
+<header>
+<h1>$video · Frame review</h1>
+<div>Focus $focus ms · Fine range $left–$right ms · Time base $clock s</div>
+<strong>$status</strong>
+</header>
+<p>Choose an image, then use the arrow keys to compare frames.
+The initial selection is the nearest frame in focus. PTS is the original presentation timestamp.
+This page contains private images. Keep it local. No data is submitted.</p>
+<section aria-label="Frames in time order">$cards</section>
+</body>
+</html>

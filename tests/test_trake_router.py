@@ -73,6 +73,47 @@ def _config() -> dict:
     }
 
 
+def test_vbs_temporal_federation_routes_native_batches_once_and_rejects_mixed_scope():
+    from src.api import _with_runtime_batches
+    from src.retrieval.batch_scope import VBS_BATCHES
+
+    native = _Core("visual")
+    router = TRAKEPipelineRouter({"visual": native}, _config())
+    ctx = SimpleNamespace(validate_batch_filters=lambda values: values or VBS_BATCHES)
+    data = _request("vbs-v3c").model_dump()
+    data["batch_filters"] = ()
+    request = _with_runtime_batches(ctx, TRAKEQueryRequest.model_validate(data))
+    router.search(request)
+    assert [batch for batch, _ in native.calls] == list(VBS_BATCHES)
+    data["batch_filters"] = ("vbs-mvk2", "vbs-v3c")
+    router.search(TRAKEQueryRequest.model_validate(data))
+    assert [batch for batch, _ in native.calls[-2:]] == ["vbs-v3c", "vbs-mvk2"]
+    for filters in (("vbs-v3c", "aic26-b2"), ("vbs-mvk1", "vbs-mvk1"), ("vbs-v3c", "vbs-other")):
+        with pytest.raises(ValueError):
+            TRAKEQueryRequest.model_validate({**data, "batch_filters": filters})
+
+
+def test_span_deadline_is_shared_across_vbs_batches_and_reset_on_new_search() -> None:
+    budgets = []
+
+    class BudgetCore(_Core):
+        def search(self, request, *, _span_budget=None, **kwargs):
+            budgets.append(_span_budget)
+            return super().search(request, **kwargs)
+
+    core = BudgetCore("visual")
+    router = TRAKEPipelineRouter({"visual": core}, _config())
+    request = _request("vbs-v3c").model_copy(
+        update={"batch_filters": ("vbs-v3c", "vbs-mvk1"), "max_span_ms": 12000}
+    )
+    router.search(request)
+    router.search(request)
+    assert budgets[0] is not None
+    assert budgets[0] is budgets[1]
+    assert budgets[2] is budgets[3]
+    assert budgets[0] is not budgets[2]
+
+
 def test_b02_temporal_quarantine_blocks_before_model_or_cache_use() -> None:
     core = _Core("organizer_clip")
     config = _config()

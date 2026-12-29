@@ -5,42 +5,106 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="EviBind Browser: Interactive Multimodal Video Retrieval with Query Refinement and Temporal Browsing">
   <title>EviBind Browser</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='10' fill='%231f7a4d'/%3E%3Cpath d='M12 11h17v5H17v3h10v4H17v3h12v5H12z' fill='white'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='13' fill='%23064c3d'/%3E%3Cpath fill='%23ffcd4d' d='M32 12l14 6-14 5Z'/%3E%3Cpath fill='white' d='M6 41L17 19C22 5 32 5 37 15l-3 11C31 36 20 37 6 41Z'/%3E%3Ccircle cx='29.7' cy='14.6' r='2.8' fill='%2306342f'/%3E%3Cpath fill='%234ff2b4' d='M3 11C14 11 26 16 32 26C22 38 7 36 3 11Z'/%3E%3Cpath fill='%23073d39' d='M15 18.5L26.5 25 15 31.5Z'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/assets/app.css">
+  <link rel="stylesheet" href="/assets/video-review.css">
+  <script src="/assets/video-review.js" defer></script>
+  <script src="/assets/competition.js" defer></script>
+  <script src="/assets/early-frames.js" defer></script>
+  <script src="/assets/search-clues.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
   <div class="app">
     <aside class="panel left" aria-label="Search">
-      <div class="panel-head"><span>Search</span><span class="num">01</span></div>
+      <div class="panel-head"><span>Search</span></div>
+      <section id="round" hidden aria-label="KIS practice">
+        <div><strong id="round-index"></strong><span id="round-time" role="timer"></span></div>
+        <progress id="round-bar" max="30" value="30" aria-label="Seconds remaining"></progress>
+        <p id="round-feedback" role="status"></p>
+        <div><button id="round-next" class="ghost" type="button">Skip</button>
+          <button id="round-stop" type="button">End practice</button></div>
+      </section>
       <form id="search-form" class="stages">
-        <label for="stage1">Describe the moment</label>
-        <textarea id="stage1" rows="3" maxlength="8192" required placeholder="e.g. a chef adds seasoning to a pot of pork ribs"></textarea>
+        <div id="dataset-scope" hidden>
+          <label for="dataset">Search in</label>
+          <select id="dataset">
+            <option value="all">All collections</option>
+            <option value="v3c">V3C</option>
+            <option value="mvk">MVK</option>
+            <option value="lhe">LHE</option>
+          </select>
+        </div>
+        <div class="query-heading">
+          <label for="stage1">Describe the moment</label>
+          <button type="button" id="unmark" class="icon-action" aria-label="Remove marks" title="Remove marks and keep the words" hidden>
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+              <path d="m3 13 10-10a2 2 0 0 1 3 0l5 5a2 2 0 0 1 0 3L11 21H8l-5-5a2 2 0 0 1 0-3Z M7 9l8 8 M11 21h10"/>
+            </svg>
+          </button>
+          <select id="query-language" aria-label="Query language" title="Auto detect, Vietnamese or English" hidden>
+            <option value="auto">Auto</option>
+            <option value="vi">VI</option>
+            <option value="en">EN</option>
+          </select>
+        </div>
+        <textarea id="stage1" rows="3" maxlength="8192" required aria-describedby="source-hint" placeholder="e.g. a chef adds seasoning to a pot of pork ribs"></textarea>
+        <span id="source-hint" class="hint" role="status" hidden></span>
         <label for="stage2">Narrow it down <span class="optional">optional</span></label>
-        <textarea id="stage2" rows="2" maxlength="8192" placeholder="e.g. then green bananas go into the pot"></textarea>
-        <button id="search-button" class="primary" type="submit">Search</button>
-        <p class="hint center-text">Ctrl + Enter to search</p>
+        <textarea id="stage2" rows="2" maxlength="8192" aria-describedby="source-hint" placeholder="e.g. then green bananas go into the pot"></textarea>
+        <div class="query-options">
+          <button id="split-query" type="button" class="link" aria-controls="split-preview" aria-expanded="false" title="Split the description into ordered steps on this machine" hidden>Split query locally</button>
+          <label id="early-option" hidden title="Preview visual matches from each collection while the final ranking runs">
+            <input id="early-enabled" type="checkbox" checked> Early frames
+          </label>
+          <label id="multi-option" hidden title="Paste a full description to start automatically. Search the description and its details in parallel, then combine their ranks. Turn off for a single search.">
+            <input id="multi-enabled" type="checkbox" checked> Auto-search pasted descriptions
+          </label>
+        </div>
+        <div id="split-preview" class="split-preview" aria-live="polite" hidden></div>
+        <label id="sequence-window" hidden>Time from first to last step
+          <select id="sequence-span">
+            <option value="">Any duration</option>
+            <option value="6000">Within 6 seconds</option>
+            <option value="12000">Within 12 seconds</option>
+            <option value="30000">Within 30 seconds</option>
+          </select>
+        </label>
+        <button id="search-button" class="primary" type="submit" title="Search (Ctrl + Enter)" aria-keyshortcuts="Control+Enter">Search</button>
+        <details id="multi-report" class="query-tools" aria-live="polite" hidden></details>
+        <details id="query-translation" class="query-tools" hidden></details>
       </form>
+      <div class="session-tools">
+        <select id="recent-searches" aria-label="Recent searches in this tab" hidden></select>
+        <span id="saved-at" class="hint" role="status" hidden></span>
+      <section id="compare" aria-label="Compare searches" hidden>
+        <button id="hold" class="ghost" type="button" title="Keep this search for comparison (B)">Keep results</button>
+        <button id="swap" class="ghost" type="button" hidden>Switch</button>
+        <button id="release" type="button" aria-label="Forget kept results" hidden>×</button>
+      </section>
       <section id="refine" class="refine" hidden aria-label="Search turns">
         <div class="panel-head"><span>Search turns</span><span id="turn-label" class="hint"></span></div>
         <div class="refine-buttons">
           <button id="undo" type="button" class="ghost">↶ Undo</button>
-          <button id="first-turn" type="button" class="ghost">First results</button>
+          <button id="redo" type="button" class="ghost">Redo ↷</button>
+          <button id="first-turn" type="button" class="ghost" title="First results">First</button>
         </div>
       </section>
+      </div>
       <section id="relations" class="relations" hidden>
-        <div class="panel-head"><span>Show links</span></div>
-        <label title="The next part of the same video"><input type="checkbox" value="NEXT" checked> Next in video <code>NEXT</code></label>
-        <label title="A part that mentions a name"><input type="checkbox" value="MENTIONS"> Mentions <code>MENTIONS</code></label>
-        <label title="Two parts that mention the same name"><input type="checkbox" value="SHARES_ENTITY"> Same name <code>SHARES_ENTITY</code></label>
-        <label title="Two parts that talk about similar things"><input type="checkbox" value="GRAPH_RELATION"> Similar topic <code>GRAPH_RELATION</code></label>
+        <div class="panel-head" title="Show context without changing the ranking"><span>Map links</span></div>
+        <label title="The next part of the same video"><input type="checkbox" value="NEXT" checked> Next in video</label>
+        <label title="A part that mentions a name"><input type="checkbox" value="MENTIONS"> Mentions</label>
+        <label title="Two parts that mention the same name"><input type="checkbox" value="SHARES_ENTITY"> Same name</label>
+        <label title="Two parts that talk about similar things"><input type="checkbox" value="GRAPH_RELATION"> Similar topic</label>
       </section>
       <section id="query-graph" class="relations" hidden>
         <div class="panel-head"><span>Looking for</span></div>
         <div id="query-graph-items"></div>
       </section>
       <div class="left-foot">
-        <div class="foot-buttons">
+        <div class="foot-buttons" data-dres-only>
+          <button id="practice" class="ghost" type="button" aria-haspopup="dialog" title="30-second KIS practice">Practice</button>
           <button id="selection-open" type="button" class="ghost">Selected <span id="selection-count">0</span></button>
           <button id="dres-open" type="button" class="ghost">DRES</button>
         </div>
@@ -50,39 +114,81 @@
     <div class="gutter" data-gutter="left" role="separator" aria-orientation="vertical" title="Drag to resize · double-click to reset"></div>
 
     <main class="panel center" aria-label="Results">
+      <button id="dres-bar" class="dres-bar" type="button" title="Open the DRES connection" hidden>
+        <span class="dres-dot" aria-hidden="true"></span>
+        <span id="dres-bar-task"></span>
+        <span id="dres-bar-time" role="timer"></span>
+      </button>
       <div class="center-head">
         <h1 id="view-title">Results</h1>
         <div class="center-tools">
+          <button id="show-details" class="frame-keys" type="button" aria-controls="detail-pane" aria-expanded="false" hidden>Details</button>
           <span id="view-meta"></span>
-          <div id="view-toggle" class="view-toggle" hidden>
-            <button type="button" data-view="graph" aria-pressed="true">Graph</button>
+          <button id="latency" type="button" class="link" aria-haspopup="dialog" title="Search timing breakdown" hidden></button>
+          <button type="button" id="coverage-toggle" class="icon-action" aria-label="Search coverage" title="Search coverage" aria-controls="rank-note" aria-expanded="false" hidden>
+            <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <circle cx="12" cy="12" r="9"/><path d="M12 11v6 M12 7v.25"/>
+            </svg>
+          </button>
+          <button type="button" id="frame-keys" class="frame-keys" aria-haspopup="dialog" aria-controls="keys-dialog" title="Frame shortcuts" hidden>
+            <svg aria-hidden="true" viewBox="0 0 24 18" width="18" height="15" fill="none" stroke="currentColor" stroke-width="1.65">
+              <rect x="1" y="1" width="22" height="16" rx="3"/>
+              <path d="M4 5h2m2 0h2m2 0h2m2 0h3M4 9h3m2 0h2m2 0h2m2 0h3M7 13h10"/>
+            </svg>
+            Keys
+          </button>
+          <div id="view-toggle" class="view-toggle" role="group" aria-label="Results view" hidden>
+            <button type="button" data-view="graph" id="graph-view" aria-pressed="false" title="Explore linked transcript excerpts by video">Speech map</button>
             <button type="button" data-view="grid" aria-pressed="false">Frames</button>
+            <button type="button" data-view="videos" aria-pressed="false">Videos</button>
           </div>
         </div>
       </div>
+      <div id="rank-note" class="rank-note" hidden></div>
       <div id="stage" class="stage">
         <div id="progress" class="progress" hidden></div>
+        <section id="early-frames" aria-label="Early visual matches" hidden>
+          <div class="early-head">
+            <strong id="early-status" role="status"></strong>
+            <button id="early-back" type="button" class="ghost small" hidden>Back to previews</button>
+            <button id="early-done" type="button" class="primary small" hidden>View results</button>
+          </div>
+          <div id="early-list"></div>
+          <div id="early-picked" hidden></div>
+        </section>
         <div id="empty" class="empty"></div>
-        <svg id="graph" class="graph" hidden role="img" aria-label="Relationship graph"></svg>
-        <div id="grid" class="grid" hidden></div>
+        <div id="guide" class="guide" hidden>
+          <strong>Describe what you remember, then press <kbd>Ctrl</kbd> + <kbd>Enter</kbd></strong>
+          <ul>
+            <li id="guide-clues" hidden><code>"text on screen"</code> and <code>'spoken words'</code> narrow the search to V3C text and speech</li>
+            <li>Click a frame, or press <kbd>1</kbd> – <kbd>9</kbd>, to see it with its neighbours</li>
+            <li><kbd>Z</kbd> enlarges, <kbd>Space</kbd> selects, <kbd>D</kbd> opens the DRES submission, <kbd>Q</kbd> types a Q&amp;A answer</li>
+          </ul>
+        </div>
+        <svg id="graph" class="graph" hidden role="group" aria-label="Speech map by video and time"></svg>
+        <div id="grid" class="grid" role="group" aria-label="Search results" hidden></div>
       </div>
-      <div id="legend" class="legend" hidden>
-        <span><i class="dot anchor"></i>First-step match</span>
-        <span><i class="dot match"></i>Final match</span>
-        <span><i class="dot related"></i>Related part</span>
-        <span class="hint">Drag to move · scroll to zoom · double-click to fit</span>
+      <div id="legend" class="legend" title="Drag to move · scroll to zoom · double-click to fit" hidden>
+        <span><i class="dot anchor"></i>Initial match</span>
+        <span><i class="dot match"></i>Speech match</span>
+        <span><i class="dot related"></i>Context</span>
       </div>
     </main>
 
     <div class="gutter" data-gutter="right" role="separator" aria-orientation="vertical" title="Drag to resize · double-click to reset"></div>
 
-    <aside class="panel right" aria-label="Details and assistant">
-      <div class="panel-head"><span>Details</span><span class="num">02</span></div>
+    <aside class="panel right" id="detail-pane" aria-label="Details and assistant">
+      <div class="panel-head"><span>Details</span><button id="close-details" type="button" aria-label="Expand results" hidden>×</button></div>
+      <p id="inspector-empty" class="inspector-empty">Click a frame to see it with its neighbouring frames and speech.</p>
       <article id="inspector" class="inspector" hidden></article>
       <div class="gutter-h" data-gutter="inspector" role="separator" aria-orientation="horizontal" title="Drag to resize · double-click to reset"></div>
       <section class="assistant" aria-label="AI Assistant">
-        <header class="assistant-head"><span class="bot" aria-hidden="true">✦</span><span>AI Assistant</span></header>
-        <div id="chat" class="chat" role="log" aria-live="polite"></div>
+        <button id="assistant-toggle" class="assistant-head" type="button" aria-controls="chat" aria-expanded="false">
+          <span class="bot" aria-hidden="true">✦</span><span>AI Assistant</span><span class="chevron" aria-hidden="true"></span>
+        </button>
+        <div id="chat" class="chat" role="log" aria-live="polite" hidden>
+          <div class="welcome">Hi! Describe a moment to search, ask a question about the selected frame, or ask me how to search.</div>
+        </div>
         <div id="chat-context" class="chat-context" hidden></div>
         <form id="chat-form" class="chat-form">
           <input id="chat-input" maxlength="8192" autocomplete="off" placeholder="Ask about the frame or describe a scene…" aria-label="Message">
@@ -92,16 +198,59 @@
     </aside>
   </div>
 
+  <dialog id="latency-dialog" aria-labelledby="latency-title">
+    <div class="dialog-head"><h2 id="latency-title">Search timing</h2><button type="button" class="close" data-close aria-label="Close">×</button></div>
+    <dl id="timing-list"></dl>
+  </dialog>
+  <dialog id="practice-dialog" aria-labelledby="practice-title">
+    <div class="dialog-head"><h2 id="practice-title">KIS practice</h2><button type="button" class="close" data-close aria-label="Close">×</button></div>
+    <p>Practice replaces search history. Your shortlist stays separate. DRES submissions and logging are off until you end practice.</p>
+    <label for="practice-file">Local question set (.json)</label>
+    <input type="file" id="practice-file" accept=".json,application/json">
+    <label for="practice-layout">Layout for this session</label>
+    <select id="practice-layout" title="Comparison alternates layouts for each pair. An odd deck starts with a warm-up.">
+      <option value="single">Keep current layout</option>
+      <option value="normal">Compare layouts · Normal first</option>
+      <option value="race">Compare layouts · Race first</option>
+    </select>
+    <p id="practice-status" role="status"></p>
+    <div class="dialog-row">
+      <button type="button" id="practice-start" class="primary" disabled>Start practice</button>
+      <button type="button" id="practice-save" class="ghost" hidden>Save results</button>
+    </div>
+    <div id="practice-summary"></div>
+  </dialog>
+
+  <dialog id="keys-dialog" aria-labelledby="keys-heading">
+    <div class="dialog-head"><h2 id="keys-heading">Frame shortcuts</h2><button type="button" class="close" data-close aria-label="Close">×</button></div>
+    <p>Search with <kbd>Ctrl</kbd> + <kbd>Enter</kbd> or click a frame to start. These keys work while a frame has focus.</p>
+    <dl>
+      <dt><kbd>←</kbd> <kbd>↑</kbd> <kbd>↓</kbd> <kbd>→</kbd></dt><dd>Move through the grid</dd>
+      <dt><kbd>1</kbd> – <kbd>9</kbd></dt><dd>Inspect a top result by rank</dd>
+      <dt><kbd>Enter</kbd></dt><dd>Inspect the focused frame</dd>
+      <dt><kbd>Space</kbd></dt><dd>Select or remove this frame</dd>
+      <dt><kbd>Z</kbd></dt><dd>Zoom in and browse by rank</dd>
+      <dt id="keys-video"><kbd>V</kbd></dt><dd>Open Full video</dd>
+      <dt><kbd>D</kbd></dt><dd>Preview a KIS submission</dd>
+      <dt><kbd>Q</kbd></dt><dd>Type a Q&amp;A answer for this frame</dd>
+      <dt><kbd>B</kbd></dt><dd>Keep results or swap with the kept search</dd>
+      <dt><kbd>R</kbd></dt><dd>Edit the refinement</dd>
+      <dt><kbd>M</kbd></dt><dd>Toggle Race mode outside Practice</dd>
+      <dt><kbd>Esc</kbd></dt><dd>Expand results in Race mode</dd>
+      <dt><kbd>/</kbd></dt><dd>Edit the first description</dd>
+    </dl>
+    <p>Use the bookmark on a thumbnail to select it directly. DRES always asks for confirmation.</p>
+  </dialog>
+
   <dialog id="selection-dialog">
     <div class="dialog-head"><h2>Selected results</h2><button type="button" class="close" data-close aria-label="Close">×</button></div>
-    <p class="hint">The order below is the rank written to the CSV file.</p>
     <div class="dialog-row">
       <select id="export-task" aria-label="Task"><option value="kis">Find the moment (KIS)</option><option value="qa">Question answering (Q&amp;A)</option></select>
       <input id="export-query-id" maxlength="32" placeholder="Query id, e.g. 01" aria-label="Query id">
     </div>
     <ol id="selected-items" class="selected-items"></ol>
     <div class="dialog-row">
-      <button id="export-csv" type="button" class="primary">Download CSV</button>
+      <button id="export-csv" type="button" class="primary" title="Export frames in the order shown">Download CSV</button>
       <button id="stage-selection" type="button" class="ghost">Save on server</button>
     </div>
     <p id="export-status" class="hint" role="status"></p>
@@ -114,8 +263,8 @@
       <label for="dres-server">Server address</label>
       <input id="dres-server" placeholder="https://eventretrieval.one" autocomplete="url">
       <div class="dialog-row">
-        <div class="grow"><label for="dres-user">Username</label><input id="dres-user" autocomplete="username"></div>
-        <div class="grow"><label for="dres-password">Password</label><input id="dres-password" type="password" autocomplete="current-password"></div>
+        <div class="grow"><label for="dres-user">Username</label><input id="dres-user" autocomplete="username" placeholder="From .env if empty"></div>
+        <div class="grow"><label for="dres-password">Password</label><input id="dres-password" type="password" autocomplete="current-password" placeholder="From .env if empty"></div>
       </div>
       <label for="dres-token">…or paste a session ID instead</label>
       <input id="dres-token" autocomplete="off" spellcheck="false">
@@ -141,7 +290,8 @@
     <select id="submit-evaluation"></select>
     <div id="submit-answer-field" hidden>
       <label for="submit-answer">Answer</label>
-      <input id="submit-answer" maxlength="256">
+      <input id="submit-answer" maxlength="256" autocomplete="off" placeholder="Type the answer">
+      <p id="submit-text-only" class="hint" hidden>DRES receives only this text. The frame is for your reference and is not sent.</p>
     </div>
     <p id="submit-summary"></p>
     <details><summary>Request body</summary><pre id="submit-body"></pre></details>
@@ -151,8 +301,89 @@
     </div>
     <p id="submit-status" class="hint" role="status"></p>
   </dialog>
+  <dialog id="video-review" aria-labelledby="vr-title">
+    <header class="vr-line">
+      <h2 id="vr-title">Full video</h2>
+      <span id="vr-scope"></span>
+      <button type="button" class="ghost" data-close aria-label="Close video review">×</button>
+    </header>
+    <form id="vr-search" class="vr-line">
+      <input id="vr-question" aria-label="Question about this video" placeholder="Ask a question to find scenes in this video" maxlength="2048" autocomplete="off" required>
+      <button id="vr-more" type="button" class="ghost" aria-expanded="false" aria-controls="vr-extra">Options</button>
+      <button id="vr-find" class="primary">Find scenes</button>
+      <div id="vr-extra" class="vr-line" hidden>
+        <input id="vr-alternate" aria-label="Alternate wording" placeholder="Optional translation or alternate wording for local search" maxlength="2048">
+        <label>Evidence <select id="vr-budget"><option>6</option><option selected>10</option><option>16</option></select></label>
+      </div>
+    </form>
+    <div class="vr-line vr-notice">
+      <span id="vr-status" role="status"></span>
+      <button type="button" id="vr-stop" hidden>Cancel</button>
+    </div>
+    <div id="vr-body" hidden>
+      <section id="vr-review" aria-label="Frame and evidence">
+        <button type="button" id="vr-photo" aria-label="Enlarge this frame"></button>
+        <div id="vr-caption"></div>
+        <div class="vr-line">
+          <button id="vr-anchor" class="ghost">Back to anchor</button>
+          <button id="vr-open" class="ghost">Open in details</button>
+          <button id="vr-pin" class="primary"></button>
+        </div>
+        <div id="vr-asr" dir="auto"></div>
+        <div class="vr-line vr-heading">
+          <strong id="vr-count"></strong>
+          <button id="vr-restore">Restore set</button>
+        </div>
+        <div id="vr-tray"></div>
+        <div class="vr-line">
+          <span id="vr-transfer"></span>
+          <button id="vr-preview" class="ghost" hidden>Review for Gemini</button>
+        </div>
+        <div id="vr-result" aria-live="polite" hidden></div>
+      </section>
+      <section id="vr-browse" aria-label="Browse video frames">
+        <div class="vr-line vr-tabs">
+          <button id="vr-time">Timeline</button>
+          <button id="vr-rank">Question rank</button>
+          <button id="vr-set">Evidence</button>
+        </div>
+        <form id="vr-jump" class="vr-line">
+          <div id="vr-transport" role="group" aria-label="Timeline controls">
+            <button type="button" id="vr-back" class="ghost" aria-label="Previous keyframe" title="Previous keyframe (&lt;)">‹</button>
+            <button type="button" id="vr-play" class="ghost" aria-label="Play keyframes" title="Play saved keyframes" aria-pressed="false">▶</button>
+            <button type="button" id="vr-forward" class="ghost" aria-label="Next keyframe" title="Next keyframe (&gt;)">›</button>
+          </div>
+          <input type="range" id="vr-seek" aria-label="Seek nearest keyframe">
+          <input id="vr-target" aria-label="Jump to minutes and seconds" placeholder="mm:ss" maxlength="12">
+          <button class="ghost">Jump</button>
+        </form>
+        <div id="vr-grid"></div>
+        <div class="vr-line vr-pages">
+          <button id="vr-prev" class="ghost">← Previous</button>
+          <span id="vr-range"></span>
+          <button id="vr-next" class="ghost">Next →</button>
+        </div>
+      </section>
+    </div>
+  </dialog>
   <dialog id="viewer" class="viewer" aria-label="Frame viewer">
-    <img id="viewer-image" alt="">
+    <div class="viewer-tools">
+      <span id="viewer-size" role="status"></span>
+      <button id="viewer-detail" type="button" aria-pressed="true" title="Use the best stored image, up to 3840 px">Best available</button>
+      <button id="viewer-pin" type="button" aria-pressed="false" hidden>Select</button>
+      <div role="group" aria-label="Magnification">
+        <button id="viewer-fit" type="button" aria-pressed="true">Fit</button>
+        <button id="viewer-native" type="button" aria-pressed="false" title="One image pixel per CSS pixel">1:1</button>
+        <button id="viewer-zoom" type="button" aria-pressed="false" title="Twice the fitted size">2×</button>
+      </div>
+    </div>
+    <div id="viewer-stage" tabindex="0" aria-label="Frame, drag to pan when zoomed">
+      <img id="viewer-image" alt="">
+    </div>
+    <div class="viewer-speech" role="status" aria-atomic="true">
+      <strong id="viewer-asr-label">ASR</strong>
+      <span id="viewer-asr" dir="auto"></span>
+    </div>
     <div class="viewer-bar">
       <button id="viewer-prev" type="button" class="ghost" aria-label="Previous frame">←</button>
       <span id="viewer-caption"></span>

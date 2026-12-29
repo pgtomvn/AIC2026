@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from typing import Any, Callable
 
 from src.contracts import TRAKEQueryRequest, TRAKEResponse
-from src.retrieval.trake_alignment import TRAKEPipeline
+from src.retrieval.trake_alignment import TRAKEPipeline, _SpanBudget
 
 _USABLE_CHANNEL_STATES = frozenset({"ready", "configured_unverified"})
 _SAFE_STATUS_FIELDS = (
@@ -187,17 +187,22 @@ class TRAKEPipelineRouter:
         request: TRAKEQueryRequest,
         *,
         default_batch_id: str | None = None,
+        _span_budget: _SpanBudget | None = None,
     ) -> TRAKEResponse:
         """Route a request without ever crossing the organizer/native spaces."""
 
         if not isinstance(request, TRAKEQueryRequest):
             request = TRAKEQueryRequest.model_validate(request)
         if len(request.batch_filters) > 1:
-            from src.retrieval.batch_scope import validate_scope
+            from src.retrieval.batch_scope import validate_trake_scope
 
             results, statuses, processing = [], {}, {}
-            for batch in validate_scope(request.batch_filters):
-                response = self.search(request.model_copy(update={"batch_filters": (batch,)}))
+            order = validate_trake_scope(request.batch_filters)
+            budget = _SpanBudget() if request.max_span_ms is not None else None
+            for batch in order:
+                response = self.search(
+                    request.model_copy(update={"batch_filters": (batch,)}), _span_budget=budget
+                )
                 if any(item.batch_id != batch for item in response.results):
                     raise ValueError("TRAKE returned an out-of-scope batch identity")
                 results.extend(response.results)
@@ -205,7 +210,6 @@ class TRAKEPipelineRouter:
                 processing[batch] = dict(self.last_query_processing)
             # Each independently validated chain is indivisible. Equal RRF rank
             # contributions avoid comparing confidence values across corpora.
-            order = validate_scope(request.batch_filters)
             results.sort(key=lambda item: (item.rank, order.index(item.batch_id)))
             ranked = tuple(item.model_copy(update={"rank": rank})
                            for rank, item in enumerate(results[:request.top_k], 1))
@@ -248,6 +252,7 @@ class TRAKEPipelineRouter:
             request,
             default_batch_id=batch_id,
             channel_statuses=statuses,
+            **({"_span_budget": _span_budget} if _span_budget is not None else {}),
         )
         processing = getattr(pipeline, "last_query_processing", {})
         if batch_id == "aic26-b2":

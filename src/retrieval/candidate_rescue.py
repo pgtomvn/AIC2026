@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from src.retrieval.fusion import ChannelRanking, canonical_key
+from src.search_timing import timed
 
 ROLLOUT_MODES = frozenset({"off", "shadow", "active"})
 
@@ -171,7 +172,8 @@ def run_candidate_rescue(
         return CandidateRescueOutcome(diagnostics, ())
 
     vector = np.asarray(query_vector, dtype=np.float32)
-    expanded = store.search(
+    expanded = timed(
+        "qdrant", store.search,
         vector,
         top_k=min(config.expanded_depth, config.max_depth),
         filters=dict(filters) if filters is not None else None,
@@ -179,7 +181,8 @@ def run_candidate_rescue(
     grouped_search = getattr(store, "search_grouped", None)
     grouped: Sequence[Mapping[str, Any]] = ()
     if callable(grouped_search):
-        grouped = grouped_search(
+        grouped = timed(
+            "qdrant", grouped_search,
             vector,
             group_by="video_id",
             top_k_groups=config.grouped_videos,

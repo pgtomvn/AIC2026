@@ -42,6 +42,9 @@ def test_static_assets_are_bounded_and_real(tmp_path):
     assert "text/html" in page.headers["content-type"]
     assert client.get("/assets/app.js").status_code == 200
     assert client.get("/assets/app.css").status_code == 200
+    for asset in ("video-review.js", "video-review.css", "competition.js"):
+        assert f"/assets/{asset}" in page.text
+        assert client.get(f"/assets/{asset}").status_code == 200
     assert client.get("/assets/settings.yaml").status_code == 404
     assert client.get("/assets/%2e%2e%2f.env").status_code == 404
 
@@ -49,6 +52,58 @@ def test_static_assets_are_bounded_and_real(tmp_path):
 def test_real_app_installs_browser_routes(tmp_path):
     app = create_app(context(tmp_path))
     assert TestClient(app).get("/").status_code == 200
+
+
+def test_real_app_answers_only_to_local_host_names(tmp_path):
+    """A web page whose domain is repointed at 127.0.0.1 must not reach DRES submit."""
+    client = TestClient(create_app(context(tmp_path)))
+    for host in ("127.0.0.1:8081", "localhost:8081", "localhost"):
+        assert client.get("/", headers={"host": host}).status_code == 200
+    for host in ("evil.example", "evil.example:8081", "127.0.0.1.evil.example"):
+        assert client.get("/", headers={"host": host}).status_code == 400
+        assert client.post("/v1/dres/submit", json={}, headers={"host": host}).status_code == 400
+
+
+@pytest.mark.parametrize("enabled,search", [(True, True), (True, False), (False, True), (False, False)])
+def test_video_review_routes_follow_the_feature_flag(tmp_path, enabled, search):
+    ctx = context(tmp_path)
+    if enabled or search:
+        ctx.config["video_qa"] = {"enabled": enabled, "search": search}
+    app = create_app(ctx)
+    client = TestClient(app)
+    base = "/v1/qa/search/session/video"
+    assert client.get(base + "/frames?candidate_id=test").status_code == (503 if enabled else 404)
+    response = client.post(base + "/evidence", json={})
+    assert response.status_code == (422 if enabled and search else 404)
+    for action in ("preview", "answer"):
+        assert client.post(f"{base}/{action}", json={}).status_code == (422 if enabled else 404)
+    assert client.post("/v1/qa/inject", json={}).status_code == 422
+
+
+@pytest.mark.parametrize("batches,expected", [
+    (["vbs-v3c"], "A boat. Red sails. By a pier."),
+    (["vbs-v3c", "vbs-mvk1"], "A boat. Red sails. By a pier."),
+    (["b1"], "A boat.. A boat. Red sails.\nBy a pier.\nBy a pier."),
+])
+def test_unified_clues_respect_batch_and_search_scope(tmp_path, batches, expected):
+    calls = []
+
+    def search(body):
+        calls.append(body)
+        return {"hits": []}
+
+    client, _, _ = browser_client(context(tmp_path), search)
+    resp = client.post("/v1/search", json={
+        "query": "A boat.", "refinement": "A boat. Red sails.\nBy a pier.\nBy a pier.",
+        "batch_filters": batches,
+    })
+    assert resp.status_code == 200
+    assert len(calls) == 1
+    assert calls[0]["batch_filters"] == batches
+    assert calls[0]["original_text"] == expected
+    # Queries and users never inherit earlier hints implicitly.
+    client.post("/v1/search", json={"query": "A second boat.", "batch_filters": batches})
+    assert calls[-1]["original_text"] == "A second boat."
 
 
 @pytest.mark.parametrize("message,intent,mode", [
@@ -250,6 +305,91 @@ def test_topic_chain_route(tmp_path, monkeypatch):
     assert client.get("/v1/graph/topic/b1/1/chain?radius=99").status_code == 422
 
 
+def test_busy_graph_search_and_chain_are_retryable(tmp_path, monkeypatch):
+    client, service, calls = browser_client(context(tmp_path))
+
+    def busy(*args):
+        raise BlockingIOError("private path")
+
+    monkeypatch.setattr(service, "_load", busy)
+    response = client.get("/v1/graph/topic/vbs-v3c/1/chain")
+    assert response.status_code == 503 and response.json()["detail"] == "graph_busy"
+    result = client.post("/v1/graph/search", json={"query": "river", "mode": "topic"}).json()
+    assert result["fallback_reason"] == "graph_busy" and result["mode"] == "conventional"
+    assert len(calls) == 1
+    scoped = client.post("/v1/graph/search", json={"query": "river", "video_ids": ["v"]}).json()
+    assert not scoped["hits"] and scoped["batch_statuses"]["b1"]["reason"] == "graph_busy"
+    assert len(calls) == 1
+
+
+def test_topic_timeout_keeps_kis_without_waiting_again_on_graph(tmp_path, monkeypatch):
+    import threading
+
+    ctx = context(tmp_path)
+    ctx.config["graph"]["topic_timeout_seconds"] = 0.02
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+
+    def slow_topic(*_):
+        entered.set()
+        release.wait(3)
+        exited.set()
+        return {"fallback_reason": "empty", "hits": [], "graph": {}}
+
+    def conventional(_):
+        assert entered.wait(2)
+        return {"hits": [{"video_id": "safe"}]}
+
+    client, service, _ = browser_client(ctx, conventional)
+    monkeypatch.setattr(service, "search", slow_topic)
+    monkeypatch.setattr(service, "object_hits", lambda *a, **kw: pytest.fail("blocked object"))
+    monkeypatch.setattr(service, "timeline_context", lambda *_: pytest.fail("blocked context"))
+    try:
+        response = client.post("/v1/search", json={"query": "fish left of fish"})
+        assert not exited.is_set(), "A timeout must not implicitly join the graph worker"
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["evidence"]["graph_fallback_reason"] == "graph_timeout"
+        assert payload["evidence"]["topic_matches"] == 0
+        assert payload["evidence"]["unavailable_channels"] == []
+        assert [h["video_id"] for h in payload["hits"]] == ["safe"]
+        assert "graph_wait;dur=" in response.headers["server-timing"]
+    finally:
+        release.set()
+        assert exited.wait(2)
+
+
+def test_abandoned_topic_work_is_bounded_and_slots_recover(tmp_path, monkeypatch):
+    import threading
+
+    ctx = context(tmp_path)
+    ctx.config["graph"]["topic_timeout_seconds"] = 0.1
+    release = threading.Event()
+    workers = []
+
+    def blocked(*_):
+        workers.append(threading.current_thread())
+        release.wait(5)
+        return {"fallback_reason": "graph_evidence_missing"}
+
+    client, service, _ = browser_client(ctx)
+    monkeypatch.setattr(service, "search", blocked)
+
+    def request():
+        return client.post("/v1/search", json={"query": "river"}).json()["evidence"]
+
+    try:
+        assert request()["graph_fallback_reason"] == "graph_timeout"
+        assert request()["graph_fallback_reason"] == "graph_timeout"
+        assert request()["graph_fallback_reason"] == "graph_busy"
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=1)
+    assert len(workers) == 2
+    monkeypatch.setattr(service, "search", lambda *_: {"fallback_reason": "graph_evidence_missing"})
+    assert "graph_fallback_reason" not in request()
+
+
 def test_auto_router_skips_the_model_when_rules_suffice(monkeypatch):
     import src.browser_api as browser
 
@@ -328,6 +468,11 @@ def test_unified_search_fuses_topic_evidence_and_survives_missing_graphs(tmp_pat
     plain = client.post("/v1/search", json={"query": "dog"}).json()
     assert [h["video_id"] for h in plain["hits"]] == ["v1", "v2"]
     assert plain["evidence"]["topic_matches"] == 0
+    assert [h["conventional_rank"] for h in plain["hits"]] == [1, 2]
+    monkeypatch.setattr(service, "timeline_context", lambda *_: pytest.fail("unused side graph"))
+    side = client.post("/v1/search", json={"query": "dog"}, headers={"X-EviBind-Context": "omit"})
+    assert side.json()["hits"] == plain["hits"]
+    assert "graph_context;" not in side.headers["server-timing"]
     graph = SimpleNamespace(encoder_fingerprint="e", search=lambda *args, **kwargs: {
         "matches": [{"rank": 1, "score": .9, "video_id": "v2", "source_frame_idx": 10,
                      "start_ms": 0, "end_ms": 5000, "text": "a dog barks"}],
@@ -336,7 +481,12 @@ def test_unified_search_fuses_topic_evidence_and_survives_missing_graphs(tmp_pat
     fused = client.post("/v1/search", json={"query": "dog", "refinement": "barking"}).json()
     assert fused["hits"][0]["video_id"] == "v2"
     assert fused["hits"][0]["graph_evidence"]["text"] == "a dog barks"
+    assert fused["hits"][0]["conventional_rank"] == 2
     assert fused["graph"]["nodes"] == [{"id": "b1:t0"}]
+    side = client.post("/v1/search", json={"query": "dog", "refinement": "barking"},
+                       headers={"X-EviBind-Context": "omit"}).json()
+    assert side["hits"] == fused["hits"]
+    assert side["graph"] == {"nodes": [], "edges": [], "query_graphs": {}}
     assert calls[-1]["original_text"] == "dog. barking" and "feedback_text" not in calls[-1]
 
 
@@ -353,3 +503,57 @@ def test_object_hits_alternate_batches_when_fractions_tie(tmp_path, monkeypatch)
     hits, _ = service.object_hits("two cars", ("b1", "b2"), [], limit=4, max_candidates=10)
     assert [(h["batch_id"], h["video_id"]) for h in hits] == [
         ("b1", "v1"), ("b2", "v1"), ("b1", "v2"), ("b2", "v2")]
+
+
+def test_topics_sharing_a_frame_keep_their_own_rank_and_interval(tmp_path, monkeypatch):
+    ctx = context(tmp_path)
+    ctx.pipeline.dense_channels = [SimpleNamespace(name="semantic_text", encoder=SimpleNamespace(
+        fingerprint="e", encode_text=lambda texts: np.array([[1, 0]])))]
+    frames = [{"batch_id": "b1", "video_id": "v1", "source_frame_idx": n, "timestamp_ms": t}
+              for n, t in [(4, 1000), (12, 11000)]]
+    client, service, _ = browser_client(ctx, lambda _: {"hits": frames})
+    graph = SimpleNamespace(encoder_fingerprint="e", search=lambda *args, **kwargs: {
+        "matches": [{"rank": i + 1, "topic_id": i, "score": .8, "video_id": "v1",
+                     "source_frame_idx": 6, "start_ms": start, "end_ms": start + 2000,
+                     "text": f"line {i}"} for i, start in enumerate((0, 10000))]})
+    monkeypatch.setattr(service, "_load", lambda *args: graph)
+    for endpoint in ("/v1/graph/search", "/v1/search"):
+        hits = client.post(endpoint, json={"query": "speech"}).json()["hits"]
+        assert [(h["rank"], h["graph_evidence"]["topic_id"], h["graph_evidence"]["text"])
+                for h in hits] == [(1, 0, "line 0"), (2, 1, "line 1")]
+
+
+def test_disabled_graph_skips_object_lookup_and_prewarm(tmp_path, monkeypatch):
+    ctx = context(tmp_path)
+    ctx.config["graph"]["enabled"] = False
+    client, service, _ = browser_client(ctx)
+
+    calls = []
+
+    def record(batch, mode):
+        calls.append((batch, mode))
+        raise FileNotFoundError
+
+    monkeypatch.setattr(service, "_load", record)
+    monkeypatch.setattr(service, "_encoder", lambda: calls.append("encoder"))
+    response = client.post("/v1/search", json={"query": "two people wearing red"})
+    assert response.status_code == 200
+    assert response.json()["hits"][0]["video_id"] == "fallback"
+    assert response.json()["evidence"]["object_matches"] == 0
+    service.warm(("b1",))
+    assert calls == []
+
+
+def test_object_only_graph_does_not_warm_topic_encoder(tmp_path, monkeypatch):
+    _, service, _ = browser_client(context(tmp_path))
+
+    def load(batch, mode):
+        if mode == "topic":
+            raise FileNotFoundError
+        return object()
+
+    calls = []
+    monkeypatch.setattr(service, "_load", load)
+    monkeypatch.setattr(service, "_encoder", lambda: calls.append("topic"))
+    service.warm(("b1",))
+    assert calls == []

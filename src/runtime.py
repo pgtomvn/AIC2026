@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -25,15 +26,18 @@ from src.evaluation.tuning import (
     load_tuning_override,
 )
 from src.indexing.text_store import TextStore
-from src.indexing.vector_store import BatchVectorStore
+from src.indexing.vector_store import BatchVectorStore, qdrant_for_batch
 from src.ingest.ledger import JobLedger, LedgerError
 from src.ingest.native_pipeline import ScratchManager
+from src.ingest.vbs_state import vbs_state_config
 from src.organizer_verification import organizer_batch_verification_passed
 from src.query.translator import OfflineVietnameseTranslator, QueryTextAdapter, TranslationCache
 from src.retrieval.raw_refiner import LocalFrameRefiner, PersistentRefinedFrameSink
 from src.retrieval.textual_kis import DenseChannel, LexicalChannel, TextualKISPipeline
+from src.search_timing import timed
 from src.utils.io_helpers import (
     configured_batch_id,
+    configured_media_roots,
     load_config,
     load_launch_identity,
     service_enabled,
@@ -100,8 +104,11 @@ class RuntimeContext:
             values = (self.selected_batch_id,)
         validated: list[str] = []
         seen: set[str] = set()
+        separate = self.config.get("services", {}).get("qdrant", {}).get("vbs_http_port") is not None
         for value in values:
             batch_id = validate_runtime_batch(value, self.config, self.ledger)
+            if separate and batch_id.startswith("vbs-") != self.selected_batch_id.startswith("vbs-"):
+                raise ValueError("batch belongs to the other Qdrant instance")
             if batch_id not in seen:
                 seen.add(batch_id)
                 validated.append(batch_id)
@@ -170,6 +177,16 @@ def build_pipeline(config: dict[str, Any] | None = None) -> TextualKISPipeline:
             project_root=PROJECT_ROOT,
         )
     selected_batch_id = configured_batch_id(settings)
+    rescue = retrieval.get("candidate_rescue")
+    # A shadow experiment issues two extra queries per collection and discards
+    # both rankings. Leave active, explicitly requested diagnostics and AIC alone.
+    if (
+        selected_batch_id.startswith("vbs-")
+        and isinstance(rescue, Mapping)
+        and str(rescue.get("mode")).strip().casefold() == "shadow"
+        and rescue.get("vbs_shadow_reads") is False
+    ):
+        rescue = {**rescue, "mode": "off"}
     readiness_batches = settings.get("readiness", {}).get("batches", {})
     selected_readiness = (
         readiness_batches.get(selected_batch_id, {})
@@ -183,9 +200,11 @@ def build_pipeline(config: dict[str, Any] | None = None) -> TextualKISPipeline:
     )
     query_adapter = build_query_adapter(settings)
     visual = models["visual"]
-    qdrant = services["qdrant"]
+    qdrant = qdrant_for_batch(services["qdrant"], selected_batch_id, interactive=True)
     meili = services["meilisearch"]
     qdrant_transport = {
+        "vbs_scope": selected_batch_id.startswith("vbs-") if qdrant.get("vbs_http_port") is not None else None,
+        "timeout_seconds": qdrant.get("timeout_seconds"),
         "prefer_grpc": bool(qdrant.get("prefer_grpc", False)),
         "grpc_port": (int(qdrant["grpc_port"]) if qdrant.get("grpc_port") is not None else None),
     }
@@ -224,6 +243,7 @@ def build_pipeline(config: dict[str, Any] | None = None) -> TextualKISPipeline:
                 "consensus_alpha": semantic_policy.consensus_alpha,
             }
 
+    vbs_runtime = selected_batch_id.startswith("vbs-")
     encoder = SigLIP2Encoder(
         model_name=visual["model_name"],
         revision=visual.get("revision"),
@@ -234,6 +254,9 @@ def build_pipeline(config: dict[str, Any] | None = None) -> TextualKISPipeline:
         local_files_only=bool(visual.get("local_files_only", True)),
         text_max_chunks=text_max_chunks,
         text_chunk_overlap=text_chunk_overlap,
+        vbs_query_cache_entries=visual.get("vbs_query_cache_entries", 0) if vbs_runtime else 0,
+        vbs_query_batch_size=visual.get("vbs_query_batch_size", 1) if vbs_runtime else 1,
+        vbs_query_cuda_graph=vbs_runtime and visual.get("vbs_query_cuda_graph") is True,
     )
     dense = [
         DenseChannel(
@@ -245,6 +268,9 @@ def build_pipeline(config: dict[str, Any] | None = None) -> TextualKISPipeline:
                 collection_template=qdrant["collections"]["native_frames"],
                 vector_size=int(visual["embedding_dim"]),
                 distance=qdrant["distance"],
+                batch_storage=qdrant.get("batch_storage"),
+                # Shared endpoints can receive a VBS filter even with an AIC default.
+                vbs_search=services["qdrant"].get("vbs_search"),
                 **qdrant_transport,
             ),
             float(weights["visual"]),
@@ -374,7 +400,7 @@ def build_pipeline(config: dict[str, Any] | None = None) -> TextualKISPipeline:
         for name in ("ocr", "asr", "metadata")
     ]
     b02 = readiness_batches.get("aic26-b2", {})
-    if b02.get("retrieval_enabled", False):
+    if b02.get("retrieval_enabled", False) and not selected_batch_id.startswith("vbs-"):
         lexical.append(LexicalChannel(
             "objects", TextStore(url=meili["url"], api_key=meili.get("api_key"),
                                  index_name="aic26_b2_objects_v1"),
@@ -409,7 +435,7 @@ def build_pipeline(config: dict[str, Any] | None = None) -> TextualKISPipeline:
             asr_routing.get("temporal_overlap_bonus", 0.3)
         ),
         asr_temporal_padding_ms=int(asr_routing.get("temporal_padding_ms", 1_000)),
-        candidate_rescue=retrieval.get("candidate_rescue"),
+        candidate_rescue=rescue,
         video_local=retrieval.get("video_local"),
         ocr_quality=ocr_quality,
         ocr_quality_store=ocr_quality_store,
@@ -423,8 +449,9 @@ def build_runtime(config: dict[str, Any] | None = None) -> RuntimeContext:
     settings = config or load_config()
     from src.readiness import build_readiness_service
 
-    ledger = JobLedger(_project_path(settings["data"]["catalog_db"]))
     selected_batch_id = configured_batch_id(settings)
+    settings = vbs_state_config(settings, selected_batch_id)
+    ledger = JobLedger(_project_path(settings["data"]["catalog_db"]))
     launch_identity = load_launch_identity(settings)
     readiness_service = build_readiness_service(
         settings,
@@ -453,7 +480,7 @@ def build_runtime(config: dict[str, Any] | None = None) -> RuntimeContext:
                 from src.ingest.frame_identity import resolve_image_frame
 
                 try:
-                    frame = resolve_image_frame(repository, payload)
+                    frame = timed("sqlite", resolve_image_frame, repository, payload)
                 except ValueError:
                     return None
                 if frame is None:
@@ -467,14 +494,14 @@ def build_runtime(config: dict[str, Any] | None = None) -> RuntimeContext:
                 except (TypeError, ValueError):
                     source_frame_idx = -1
                 if source_frame_idx >= 0:
-                    frame = repository.get_frame(batch_id, video_id, source_frame_idx)
+                    frame = timed("sqlite", repository.get_frame, batch_id, video_id, source_frame_idx)
             if frame is None:
                 try:
                     start = int(payload.get("start_ms", payload.get("timestamp_ms", 0)))
                     end = int(payload.get("end_ms", start))
                 except (TypeError, ValueError):
                     return None
-                frame = repository.nearest_frame(batch_id, video_id, (start + end) // 2)
+                frame = timed("sqlite", repository.nearest_frame, batch_id, video_id, (start + end) // 2)
             if frame is None:
                 return None
             mapped_payload = dict(payload)
@@ -493,6 +520,7 @@ def build_runtime(config: dict[str, Any] | None = None) -> RuntimeContext:
             pipeline.frame_resolver = BatchedFrameResolver(
                 repository,
                 scalar_fallback=resolve_segment if metadata_resolution == "asr_only_batched" else None,
+                vbs_batch_anchors=settings["retrieval"].get("vbs_batch_anchors") is True,
             )
 
     advanced_kis = settings.get("retrieval", {}).get("advanced_kis", {})
@@ -503,7 +531,8 @@ def build_runtime(config: dict[str, Any] | None = None) -> RuntimeContext:
         and bool(advanced_kis.get("enabled", True))
     ):
         from src.retrieval.color_filter import AdvancedKISReranker, HSVColorVerifier
-        from src.retrieval.qa_media import CanonicalImageResolver
+        from src.retrieval.hsv_config import color_resolver as build_color_resolver
+        from src.retrieval.hsv_config import configured_hsv_index
         from src.retrieval.spatial_graph import SpatialOntologyConfig
         from src.retrieval.spatial_rerank import OrganizerObjectArchive
 
@@ -533,10 +562,19 @@ def build_runtime(config: dict[str, Any] | None = None) -> RuntimeContext:
             max_detections_per_node=int(ontology.get("max_detections_per_node", 6)),
             beam_width=int(ontology.get("beam_width", 512)),
         )
+        # A combined VBS launch can select V3C first and still serve MVK1 frames.
+        if selected_batch_id.startswith("vbs-"):
+            object_batch = "vbs-mvk1"
+            archive_path = advanced_kis.get("vbs_mvk1_object_archive", "data/graphs/vbs-mvk1/objects.zip")
+            if os.environ.get("AIC_VBS_MVK1_VISIONE") == "1":
+                archive_path = "data/graphs/vbs-mvk1/visione/objects.zip"
+        else:
+            object_batch = str(advanced_kis.get("object_batch_id", "aic25-b1-reference"))
+            archive_path = advanced_kis.get("object_archive", "objects-aic25-b1.zip")
         object_archive = OrganizerObjectArchive(
-            _project_path(str(advanced_kis.get("object_archive", "objects-aic25-b1.zip"))),
+            _project_path(str(archive_path)),
             allowed_root=PROJECT_ROOT,
-            batch_id=str(advanced_kis.get("object_batch_id", "aic25-b1-reference")),
+            batch_id=object_batch,
             confidence_threshold=float(
                 advanced_kis.get("object_confidence_threshold", 0.50)
             ),
@@ -548,25 +586,17 @@ def build_runtime(config: dict[str, Any] | None = None) -> RuntimeContext:
                 advanced_kis.get("object_cache_bytes", 16 * 1024 * 1024)
             ),
         )
-        color_resolver = CanonicalImageResolver(
-            (PROJECT_ROOT,),
-            max_input_bytes=int(
-                advanced_kis.get("color_max_source_bytes", 16 * 1024 * 1024)
-            ),
-            max_dimension=int(advanced_kis.get("color_image_dimension", 224)),
-            normalized_cache_entries=int(
-                advanced_kis.get("color_cache_entries", 512)
-            ),
-            normalized_cache_bytes=int(
-                advanced_kis.get("color_cache_bytes", 16 * 1024 * 1024)
-            ),
-        )
+        color_resolver = build_color_resolver(settings)
         advanced_color_resolver = color_resolver
+        verification_budget = advanced_kis.get("verification_budget_ms", 20)
+        if selected_batch_id == "vbs-v3c":
+            verification_budget = advanced_kis.get("v3c_verification_budget_ms", verification_budget)
         pipeline.advanced_reranker = AdvancedKISReranker(
             repository,
             object_archive,
             HSVColorVerifier(
                 color_resolver,
+                index=configured_hsv_index(settings) if selected_batch_id.startswith("vbs-") else None,
                 max_entries=int(advanced_kis.get("color_cache_entries", 512)),
                 max_cache_bytes=int(
                     advanced_kis.get("color_cache_bytes", 16 * 1024 * 1024)
@@ -579,7 +609,7 @@ def build_runtime(config: dict[str, Any] | None = None) -> RuntimeContext:
                 advanced_kis.get("color_absent_multiplier", 0.65)
             ),
             color_workers=int(advanced_kis.get("color_workers", 2)),
-            verification_budget_ms=float(advanced_kis.get("verification_budget_ms", 20)),
+            verification_budget_ms=float(verification_budget),
             relation_beta=float(advanced_kis.get("relation_beta", 0.40)),
             strict_color_threshold=float(
                 advanced_kis.get("strict_color_roi_threshold", 0.12)
@@ -708,8 +738,24 @@ def build_runtime(config: dict[str, Any] | None = None) -> RuntimeContext:
                     trake_settings.get("trajectory_snapshot_lock_timeout_seconds", 600)
                 ),
             )
+        v3c_source = None
+        if (selected_batch_id.startswith("vbs-") and channel_name == "visual" and snapshot_store
+                and settings["data"].get("vbs_data_root") and trake_settings.get("v3c_local_trajectory_pages")):
+            from src.indexing.vector_receipt import vector_receipt_prefix
+            from src.indexing.vector_store import batch_collection_name
+            from src.ingest.vbs_state import vbs_embedding_root
+            from src.retrieval.v3c_trajectories import V3CSource
+
+            options = settings["services"]["qdrant"]
+            v3c_source = V3CSource(
+                _project_path(settings["data"]["catalog_db"]),
+                vbs_embedding_root(settings) / "vbs-v3c" / channel.encoder.fingerprint,
+                batch_collection_name(options["collections"]["native_frames"], "vbs-v3c"),
+                vector_receipt_prefix(options, "vbs-v3c"),
+            )
         trajectory_cache = TRAKETrajectoryCache(
             channel.store,
+            v3c_source=v3c_source,
             vector_size=int(channel.store.vector_size),
             # Keep scroll responses bounded. Large 16K-vector gRPC responses
             # exceed the local Qdrant deadline on the canonical B01 collection.
@@ -746,27 +792,29 @@ def build_runtime(config: dict[str, Any] | None = None) -> RuntimeContext:
             query_adapter=pipeline.query_adapter,
             lexical_channels=pipeline.lexical_channels,
         )
-    from src.retrieval.batch_scope import search_batches
+    from src.retrieval.batch_scope import BATCHES, VBS_BATCHES, search_batches
 
     scope = search_batches(settings, selected_batch_id)
     batch_cores = {}
-    if len(scope) > 1:
-        # Both audited references share an encoder, but must retain independent
-        # resident trajectories. Never swap/reload the full cache in a request.
+    if len(scope) > 1 and (set(scope) == set(BATCHES) or set(scope).issubset(VBS_BATCHES)):
+        # One resident trajectory cache per batch. Sharing the encoder is safe,
+        # sharing a single-entry cache would evict the previous batch at warmup.
         from copy import copy
 
-        organizer = trake_cores.get("organizer_clip")
-        if organizer is not None:
-            batch_cores[scope[0]] = organizer
-            alternate = copy(organizer)
-            original_cache = organizer.trajectory_cache
-            alternate.trajectory_cache = TRAKETrajectoryCache(
-                original_cache.vector_store, vector_size=original_cache.vector_size,
-                batch_size=original_cache.batch_size,
-                fingerprint_provider=original_cache.fingerprint_provider,
-                snapshot_store=original_cache.snapshot_store,
-            )
-            batch_cores[scope[1]] = alternate
+        primary = trake_cores.get("visual" if selected_batch_id in VBS_BATCHES else "organizer_clip")
+        if primary is not None:
+            batch_cores[scope[0]] = primary
+            original_cache = primary.trajectory_cache
+            for batch in scope[1:]:
+                alternate = copy(primary)
+                alternate.trajectory_cache = TRAKETrajectoryCache(
+                    original_cache.vector_store, vector_size=original_cache.vector_size,
+                    batch_size=original_cache.batch_size,
+                    fingerprint_provider=original_cache.fingerprint_provider,
+                    snapshot_store=original_cache.snapshot_store,
+                    v3c_source=original_cache.v3c_source,
+                )
+                batch_cores[batch] = alternate
     trake_pipeline = TRAKEPipelineRouter(
         trake_cores,
         settings,
@@ -836,7 +884,7 @@ def build_runtime(config: dict[str, Any] | None = None) -> RuntimeContext:
             reasoning_ttl_seconds=int(qa.get("reasoning_cache_ttl_seconds", 2_592_000)),
         )
         qa_image_resolver = CanonicalImageResolver(
-            (PROJECT_ROOT,),
+            configured_media_roots(settings, project_root=PROJECT_ROOT),
             max_input_bytes=int(qa.get("image_max_source_bytes", 16 * 1024 * 1024)),
             max_dimension=int(qa.get("image_max_dimension", 768)),
         )

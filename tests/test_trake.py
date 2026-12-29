@@ -172,6 +172,121 @@ def test_penalized_dp_matches_exhaustive_viterbi_objective() -> None:
     assert result[1] == pytest.approx(objective(expected) / similarities.shape[0])
 
 
+def test_short_event_limit_reconsiders_a_weaker_prefix() -> None:
+    # The best unbounded path starts in an earlier scene. Filtering it out
+    # after alignment would also discard the valid lower-scoring prefix.
+    scores = np.array([[9, 7, 0, 0], [0, 0, 9, 0], [0, 0, 0, 9]])
+    times = (0, 90_000, 96_000, 102_000)
+    assert strict_monotonic_alignment(scores, timestamps_ms=times)[0] == (0, 2, 3)
+    result = strict_monotonic_alignment(scores, timestamps_ms=times, max_span_ms=12_000)
+    assert result == ((1, 2, 3), 25 / 3)
+    # Each gap is 6 seconds, but the span includes both.
+    assert strict_monotonic_alignment(scores, timestamps_ms=times, max_span_ms=11_999) is None
+    assert strict_monotonic_alignment(scores[:1], timestamps_ms=times, max_span_ms=1) == ((0,), 9)
+
+
+@pytest.mark.parametrize("gap_cost,shot_cost", [(0, 0), (0.5, 0), (0, 0.25), (0.5, 0.25)])
+def test_bounded_alignment_matches_exhaustive_search(gap_cost: float, shot_cost: float) -> None:
+    rng = np.random.default_rng(190)
+    for _ in range(60):
+        n = int(rng.integers(3, 10))
+        stages = int(rng.integers(2, min(n, 5) + 1))
+        matrix = rng.integers(-2, 3, size=(stages, n))
+        frames = rng.integers(1, 7, size=n).cumsum().tolist()
+        times = (rng.integers(1, 6, size=n).cumsum() * 500).tolist()
+        shots = rng.choice([None, "a", "b"], size=n).tolist()
+        span = int(rng.integers(1, 18)) * 500
+        candidates = []
+        for path in combinations(range(n), stages):
+            if times[path[-1]] - times[path[0]] > span:
+                continue
+            score = float(sum(matrix[k, pos] for k, pos in enumerate(path)))
+            for a, b in zip(path, path[1:]):
+                score -= gap_cost * max(0, times[b] - times[a] - 1000) / 1000
+                if shots[a] and shots[b] and shots[a] != shots[b]:
+                    score -= shot_cost
+            candidates.append((-score / stages, frames[path[-1]] - frames[path[0]], path))
+        result = strict_monotonic_alignment(
+            matrix,
+            frames,
+            timestamps_ms=times,
+            shot_ids=shots,
+            max_gap_ms=1000,
+            gap_penalty_per_second=gap_cost,
+            shot_boundary_penalty=shot_cost,
+            max_span_ms=span,
+        )
+        if candidates:
+            negative, _, expected = min(candidates)
+            assert result == (expected, -negative)
+        else:
+            assert result is None
+
+
+def test_short_event_spans_across_blocks_and_large_timestamps() -> None:
+    times = [2**63 - 1000 + k for k in range(800)]
+    scores = np.zeros((3, 800))
+    scores[0, 565] = scores[1, 566] = scores[2, 799] = 1
+    assert strict_monotonic_alignment(
+        scores, timestamps_ms=times, max_span_ms=300, max_gap_ms=500, gap_penalty_per_second=1
+    ) == ((565, 566, 799), 1)
+    with pytest.raises(ValueError, match="timestamps_ms"):
+        strict_monotonic_alignment(scores, max_span_ms=300)
+    for invalid in (True, 0, -1, 1.0):
+        with pytest.raises(ValueError, match="max_span_ms"):
+            strict_monotonic_alignment(scores, timestamps_ms=times, max_span_ms=invalid)
+
+
+def test_shot_span_matches_brute_force_without_resolving_windows(monkeypatch) -> None:
+    from src.retrieval import trake_alignment
+
+    # At frame 2 the first start dominates. Only the second is still viable at 3.
+    matrix = np.array([[9, 7, 0, 0, 0], [0, 0, 9, 0, 0], [0, 0, 0, 9, 0]])
+    times = (0, 1000, 1500, 2500, 3100)
+    shots = ("a", "a", "b", "b", None)
+    candidates = []
+    for path in combinations(range(len(times)), 3):
+        if times[path[-1]] - times[path[0]] > 1500:
+            continue
+        score = sum(matrix[i, col] for i, col in enumerate(path))
+        for a, b in zip(path, path[1:]):
+            if shots[a] and shots[b] and shots[a] != shots[b]:
+                score -= 0.02
+        candidates.append((-score / 3, path[-1] - path[0], path))
+
+    # Keep the public call below and catch recursive calls through the module.
+    def repeated_window(*args, **kwargs):
+        pytest.fail("bounded alignment called the full solver again")
+
+    monkeypatch.setattr(trake_alignment, "strict_monotonic_alignment", repeated_window)
+    result = strict_monotonic_alignment(
+        matrix, timestamps_ms=times, shot_ids=shots,
+        shot_boundary_penalty=0.02, max_span_ms=1500,
+    )
+    negative, _, expected = min(candidates)
+    assert result[0] == expected == (1, 2, 3)
+    assert result[1] == pytest.approx(-negative)
+
+
+def test_shot_span_on_two_thousand_frames_finishes_within_two_seconds() -> None:
+    n = 2000
+    rng = np.random.default_rng(44)
+    scores = rng.uniform(-1, 0, size=(5, n))
+    expected = (1499, 1570, 1619, 1670, 1799)
+    scores[range(5), expected] = 1
+    times = tuple(range(0, n * 100, 100))
+    shots = tuple(f"shot-{i // 3}" for i in range(n))
+    start = time.perf_counter()
+    result = strict_monotonic_alignment(
+        scores, timestamps_ms=times, shot_ids=shots, max_span_ms=30_000,
+        max_gap_ms=120_000, gap_penalty_per_second=0.001, shot_boundary_penalty=0.02,
+    )
+    elapsed = time.perf_counter() - start
+    assert result[0] == expected
+    assert result[1] == pytest.approx(1 - 0.02 * 4 / 5)
+    assert elapsed <= 2.0
+
+
 class _Encoder:
     def encode_text(self, text: str | list[str]) -> np.ndarray:
         values = [text] if isinstance(text, str) else text
@@ -362,6 +477,193 @@ def _request() -> TRAKEQueryRequest:
         batch_filters=("aic25-b1-reference",),
         top_k=100,
     )
+
+
+def test_trake_span_is_optional_strict_and_applied_per_candidate() -> None:
+    payload = _request().model_dump()
+    assert "max_span_ms" not in payload
+    for invalid in (True, 0, -1, 1.0, "100", 120_001):
+        with pytest.raises(ValueError, match="max_span_ms"):
+            TRAKEQueryRequest(**payload, max_span_ms=invalid)
+    request = TRAKEQueryRequest(**payload, max_span_ms=100)
+    assert request.model_dump()["max_span_ms"] == 100
+    pipeline = TRAKEPipeline(encoder=_Encoder(), vector_store=_Store(), channel_name="organizer_clip")
+    assert len(pipeline.search(request).results) == 2
+    assert not pipeline.search(TRAKEQueryRequest(**payload, max_span_ms=98)).results
+
+
+def test_span_timeout_reranks_whole_batch_unbounded_without_retrieval(monkeypatch) -> None:
+    from src.api import _safe_channel_statuses, _safe_query_processing
+    from src.retrieval import trake_alignment
+
+    store = _Store()
+    pipeline = TRAKEPipeline(encoder=_Encoder(), vector_store=store)
+    unbounded = pipeline.search(_request())
+    calls = len(store.group_calls)
+    request = _request().model_copy(update={"max_span_ms": 98})
+    clock = [0.0]
+    monkeypatch.setattr(trake_alignment, "monotonic", lambda: clock[0], raising=False)
+    original = trake_alignment._bounded_alignment
+
+    def slow_video(*args, **kwargs):
+        result = original(*args, **kwargs)
+        clock[0] += 2.1  # First video is infeasible and consumes the budget.
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trake_alignment, "_bounded_alignment", slow_video)
+        response = pipeline.search(request)
+    assert response.results == unbounded.results
+    assert len(store.group_calls) == calls * 2
+    statuses = _safe_channel_statuses(response.channel_statuses)
+    processing = _safe_query_processing(pipeline.last_query_processing)
+    assert statuses["temporal_sequence"]["reason_code"] == "trake_span_deadline_unbounded"
+    assert processing["temporal_sequence"]["reason_code"] == "trake_span_deadline_unbounded"
+    assert not pipeline.search(request).results
+    assert "temporal_sequence" not in pipeline.last_query_processing
+
+
+def test_span_deadline_interrupts_a_long_timeline_during_alignment(monkeypatch) -> None:
+    from src.retrieval import trake_alignment
+
+    ticks = iter([0.0, 1.0, 2.0])
+    monkeypatch.setattr(trake_alignment, "monotonic", lambda: next(ticks, 2.0), raising=False)
+    with pytest.raises(TimeoutError, match="span"):
+        strict_monotonic_alignment(
+            np.ones((4, 2000)), timestamps_ms=range(2000),
+            shot_ids=["a", "b"] * 1000, shot_boundary_penalty=0.02,
+            max_span_ms=120, deadline=2.0,
+        )
+
+
+def test_snapshot_group_scores_match_brute_force_across_blocks_and_ties() -> None:
+    rng = np.random.default_rng(420)
+    lengths = rng.integers(1, 7, size=131)
+    offsets = np.cumsum([0, *lengths])
+    videos = {
+        f"{len(lengths)-i:05d}": slice(offsets[i], offsets[i + 1])
+        for i in reversed(range(len(lengths)))
+    }
+    vectors = rng.integers(-2, 3, (offsets[-1], 5)).astype(np.float32)
+    queries = rng.integers(-2, 3, (7, 5)).astype(np.float32)
+    queries[0] = 0
+    for depth in (1, 30, 300):
+        results = TRAKEPipeline._snapshot_groups(queries, vectors, videos, depth)
+        for query, groups in zip(queries, results, strict=True):
+            best = {v: float(np.max(vectors[s] @ query)) for v, s in videos.items()}
+            assert groups == [
+                {"group_id": v, "score": best[v]}
+                for v in sorted(best, key=lambda v: (-best[v], v))[:depth]
+            ]
+
+
+def test_paged_span_reuses_scores_but_rechecks_constraints_and_variants(monkeypatch) -> None:
+    from dataclasses import replace
+
+    from src.retrieval.v3c_trajectories import PagedVectors
+
+    class Store(_Store):
+        def iter_points_with_vectors(self, filters, **kwargs):
+            for video in ("00002", "00007"):
+                for i, tick in enumerate((100, 250, 800)):
+                    vector = [1.0, 0.0] if i == 0 else [0.0, 1.0]
+                    point = _point(video, 11 + i * 7, tick, vector)
+                    point["payload"]["batch_id"] = "vbs-v3c"
+                    yield point
+
+    store = Store()
+    cache = TRAKETrajectoryCache(store)
+    cache.warm("vbs-v3c")
+    entry = cache.require("vbs-v3c")
+    pipeline = TRAKEPipeline(encoder=_Encoder(), vector_store=store, trajectory_cache=cache)
+    request = _request().model_copy(update={"batch_filters": ("vbs-v3c",), "max_span_ms": 150})
+    queries, processings = pipeline._query_embeddings(_Encoder(), request)
+    variants = (queries[0], np.vstack((-queries[1], queries[1])), queries[2])
+    monkeypatch.setattr(pipeline, "_query_embeddings", lambda *_: (variants, processings))
+    expected = pipeline.search(request).results
+    assert [r.video_id for r in expected] == ["00002", "00007"]
+    paged = PagedVectors([entry.vectors[:3], entry.vectors[3:]])
+    published = replace(entry, vectors=paged)
+    monkeypatch.setattr(cache, "require", lambda _: published)
+    assert pipeline.search(request).results == expected
+    assert not pipeline.search(request.model_copy(update={"max_span_ms": 149})).results
+    monkeypatch.setattr(PagedVectors, "SCORE_BUDGET_BYTES", 1)
+    assert pipeline.search(request).results == expected
+
+
+def test_vbs_alternative_matches_keep_primary_ranking_and_source_frames(monkeypatch) -> None:
+    from src.retrieval import trake_alignment
+
+    selections = []
+
+    class Repeats(_Store):
+        def search_grouped(self, query_vector, **kwargs):
+            selections.append(kwargs["group_by"])
+            return [{"group_id": "00007", "score": 0.95, "hits": []}]
+
+        def iter_points_with_vectors(self, filters, **kwargs):
+            for i, tick in enumerate((100, 200, 1300, 1400, 4300, 4400)):
+                point = _point("00007", 50 + 3 * i, tick, [1.0, 0.0] if i % 2 == 0 else [0.0, 1.0])
+                point["payload"]["batch_id"] = "vbs-v3c"
+                yield point
+
+    store = Repeats()
+    cache = TRAKETrajectoryCache(store)
+    pipeline = TRAKEPipeline(encoder=_Encoder(), vector_store=store, trajectory_cache=cache)
+    cache.warm("vbs-v3c")
+    data = {**_request().model_dump(), "batch_filters": ("vbs-v3c",), "max_span_ms": 500}
+    standard = TRAKEQueryRequest(**data)
+    assert "occurrences_per_video" not in standard.model_dump()
+    pipeline.search(standard.model_copy(update={"max_span_ms": None}))
+    assert selections and set(selections) == {"video_id"}
+    selections.clear()
+    first = pipeline.search(standard).results[0]
+    assert not selections
+    assert "alternative_matches" not in first.model_dump()
+    full_passes = []
+
+    def count_full_passes(matrix, *args, **kwargs):
+        if matrix.shape[1] == 6:
+            full_passes.append(kwargs["deadline"])
+        return strict_monotonic_alignment(matrix, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trake_alignment, "strict_monotonic_alignment", count_full_passes)
+        response = pipeline.search(TRAKEQueryRequest(**data, occurrences_per_video=3))
+    assert len(full_passes) == 1
+    assert not selections
+    assert len(response.results) == 1
+    result = response.results[0]
+    assert result.model_dump(exclude={"alternative_matches"}) == first.model_dump()
+    assert result.source_frame_indices == (50, 53)
+    assert [[step.source_frame_idx for step in group] for group in result.alternative_matches] == [
+        [56, 59],
+        [62, 65],
+    ]
+    assert (
+        len(
+            pipeline.search(TRAKEQueryRequest(**data, occurrences_per_video=2))
+            .results[0]
+            .alternative_matches
+        )
+        == 1
+    )
+    invalid = result.model_dump(exclude={"source_frame_indices"})
+    invalid["alternative_matches"] = (result.stage_matches,)
+    with pytest.raises(ValueError, match="separate"):
+        type(result).model_validate(invalid)
+    invalid["alternative_matches"] = (result.alternative_matches[0][:1],)
+    with pytest.raises(ValueError, match="contiguous"):
+        type(result).model_validate(invalid)
+    with pytest.raises(ValueError, match="VBS"):
+        pipeline.search(
+            TRAKEQueryRequest(**_request().model_dump(), max_span_ms=500, occurrences_per_video=2)
+        )
+    with pytest.raises(ValueError, match="max_span_ms"):
+        TRAKEQueryRequest(**_request().model_dump(), occurrences_per_video=2)
+    for invalid_limit in (0, 4, False, 1.5, "3"):
+        with pytest.raises(ValueError, match="occurrences_per_video"):
+            TRAKEQueryRequest(**data, occurrences_per_video=invalid_limit)
 
 
 def test_pipeline_ranks_one_alignment_per_video_with_canonical_frames() -> None:

@@ -20,6 +20,103 @@ from src.readiness import (
 )
 
 
+def test_vbs_liveness_has_own_five_second_cache_and_two_second_limit(tmp_path):
+    clock = [0.0]
+
+    class ProbeHTTP(_HTTP):
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            if self.fail:
+                raise requests.Timeout("secret")
+            return _Response(
+                200,
+                {
+                    "result": {
+                        "status": "green",
+                        "optimizer_status": "ok",
+                        "points_count": 2,
+                        "config": {"params": {"vectors": {"size": 768}}},
+                    }
+                },
+            )
+
+    http = ProbeHTTP(fail=True)
+    config = _config(tmp_path)
+    config["services"]["qdrant"]["collections"]["native_frames"] = "test_{batch}"
+    service = ReadinessService(
+        config, http_client=http, clock=lambda: clock[0], selected_batch_id="vbs-v3c"
+    )
+    result = service.vbs_qdrant()
+    assert result["state"] == "unreachable" and result["latency_ms"] >= 0
+    assert http.calls[0][2]["timeout"] == 2
+    clock[0] = 4.99
+    assert service.vbs_qdrant() == result and len(http.calls) == 1
+    clock[0] = 5
+    http.fail = False
+    assert service.vbs_qdrant()["state"] == "ready"
+    assert len(http.calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("second", "size", "points", "expected"),
+    [
+        ("yellow", 768, 2, "optimizing"),
+        ("red", 768, 2, "unreachable"),
+        ("green", 512, 2, "unreachable"),
+        ("green", 768, 0, "unreachable"),
+    ],
+)
+def test_live_check_covers_sibling_collections(tmp_path, second, size, points, expected):
+    class ProbeHTTP(_HTTP):
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            sibling = "mvk1" in url
+            return _Response(
+                200,
+                {
+                    "result": {
+                        "status": second if sibling else "green",
+                        "optimizer_status": "ok",
+                        "points_count": points if sibling else 2,
+                        "config": {"params": {"vectors": {"size": size if sibling else 768}}},
+                    }
+                },
+            )
+
+    config = _config(tmp_path)
+    config["retrieval"] = {"vbs_all_batches": {"enabled": True, "batches": ["vbs-v3c", "vbs-mvk1"]}}
+    http = ProbeHTTP()
+    service = ReadinessService(config, http_client=http, selected_batch_id="vbs-v3c")
+    assert service.vbs_qdrant()["state"] == expected
+    assert len(http.calls) == 2
+
+
+def test_stalled_vbs_probe_has_one_shared_deadline(tmp_path):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    release = threading.Event()
+
+    class Stalled(_HTTP):
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            release.wait(5)
+            return _Response(200, {"result": {"status": "green", "optimizer_status": "ok"}})
+
+    http = Stalled()
+    service = ReadinessService(_config(tmp_path), http_client=http, selected_batch_id="vbs-v3c")
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            start = time.monotonic()
+            results = list(pool.map(lambda _: service.vbs_qdrant(), range(4)))
+            assert time.monotonic() - start < 2.1
+            assert len(http.calls) == 1
+            assert all(r["state"] == "unreachable" and r["latency_ms"] <= 2000 for r in results)
+    finally:
+        release.set()
+
+
 class _Response:
     def __init__(self, status_code: int, payload: Any) -> None:
         self.status_code = status_code
@@ -80,6 +177,33 @@ class _HTTP:
         if "/indexes/" in url:
             return _Response(200, {"estimatedTotalHits": 0})
         raise AssertionError(f"unexpected readiness request: {method} {url}")
+
+
+@pytest.mark.parametrize(
+    ("batch", "status", "optimizer", "size", "reason"),
+    [
+        ("vbs-v3c", "yellow", "ok", 768, "collection_optimizing"),
+        ("vbs-v3c", "yellow", "ok", 512, "vector_dimension_mismatch"),
+        ("vbs-mvk1", "yellow", {"error": "failed"}, 768, "collection_not_green"),
+        ("vbs-v3c", "red", "ok", 768, "collection_not_green"),
+        ("aic25-b1-reference", "yellow", "ok", 768, "collection_not_green"),
+    ],
+)
+def test_only_healthy_vbs_optimization_is_retryable(
+    tmp_path: Path, batch: str, status: str, optimizer: Any, size: int, reason: str
+) -> None:
+    class OptimizingHTTP(_HTTP):
+        def request(self, method: str, url: str, **kwargs: Any) -> _Response:
+            assert method == "GET" and "/collections/native_" in url
+            return _Response(200, {"result": {
+                "status": status, "optimizer_status": optimizer, "points_count": 1,
+                "config": {"params": {"vectors": {"size": size}}},
+            }})
+
+    service = ReadinessService(_config(tmp_path), project_root=tmp_path, http_client=OptimizingHTTP())
+    channel = service._probe_qdrant("visual", batch, ChannelApplicability.REQUIRED)
+    assert not channel.usable
+    assert channel.reason_code == reason
 
 
 def test_reasoning_refresh_rechecks_services_without_rescanning_corpus(tmp_path: Path) -> None:

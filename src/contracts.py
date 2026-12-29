@@ -611,9 +611,10 @@ class QACandidateRequest:
         if len(filters) != len(set(filters)):
             raise ValueError("batch_filters must not contain duplicates")
         if len(filters) > 1:
-            from src.retrieval.batch_scope import validate_scope
+            from src.retrieval.batch_scope import VBS_BATCHES, validate_scope
 
-            validate_scope(filters)
+            if not set(filters).issubset(VBS_BATCHES):
+                validate_scope(filters)
         object.__setattr__(self, "batch_filters", filters)
         _require_int(self.top_k, "top_k", minimum=1)
         if self.top_k > 50:
@@ -1369,6 +1370,12 @@ class TRAKEQueryRequest(_TRAKEModel):
     stages: tuple[TRAKEStage, ...] = Field(min_length=2, max_length=20)
     batch_filters: tuple[str, ...] = ()
     top_k: int = Field(default=100, ge=1, le=100, strict=True)
+    occurrences_per_video: int = Field(
+        default=1, ge=1, le=3, strict=True, exclude_if=lambda n: n == 1
+    )
+    max_span_ms: int | None = Field(
+        default=None, gt=0, le=120_000, strict=True, exclude_if=lambda value: value is None
+    )
     query_language: Literal["auto", "vi", "en"] = "auto"
     global_description_en: str | None = Field(default=None, min_length=1)
     global_entity_constraints: tuple[EntityConstraint, ...] = ()
@@ -1384,16 +1391,18 @@ class TRAKEQueryRequest(_TRAKEModel):
         if any(not item.strip() for item in value):
             raise ValueError("batch_filters must contain only non-empty strings")
         if len(value) > 1:
-            from src.retrieval.batch_scope import validate_scope
+            from src.retrieval.batch_scope import validate_trake_scope
 
             try:
-                validate_scope(value)
+                validate_trake_scope(value)
             except ValueError:
-                raise ValueError("TRAKE requires exactly one batch outside audited B01 + B02 scope") from None
+                raise ValueError("TRAKE requires exactly one batch, B01 + B02 or distinct VBS batches") from None
         return value
 
     @model_validator(mode="after")
     def _validate_stage_order(self) -> TRAKEQueryRequest:
+        if self.occurrences_per_video > 1 and self.max_span_ms is None:
+            raise ValueError("multiple occurrences require max_span_ms")
         expected = tuple(range(1, len(self.stages) + 1))
         actual = tuple(stage.stage_index for stage in self.stages)
         if actual != expected:
@@ -1436,20 +1445,35 @@ class TRAKEResponseItem(_TRAKEModel):
     batch_id: str = Field(min_length=1)
     video_id: str = Field(min_length=1)
     stage_matches: tuple[TRAKEStageMatch, ...] = Field(min_length=2, max_length=20)
+    alternative_matches: tuple[tuple[TRAKEStageMatch, ...], ...] = Field(
+        default=(), max_length=2, exclude_if=lambda groups: not groups
+    )
     confidence_score: float = Field(ge=0.0, le=1.0, allow_inf_nan=False, strict=True)
 
     @model_validator(mode="after")
     def _validate_alignment(self) -> TRAKEResponseItem:
         expected = tuple(range(1, len(self.stage_matches) + 1))
-        actual = tuple(item.stage_index for item in self.stage_matches)
-        if actual != expected:
-            raise ValueError("stage matches must be contiguous from 1")
-        frames = tuple(item.source_frame_idx for item in self.stage_matches)
-        if any(left >= right for left, right in zip(frames, frames[1:])):
-            raise ValueError("source_frame_idx values must be strictly increasing")
-        timestamps = tuple(item.timestamp_ms for item in self.stage_matches)
-        if any(left >= right for left, right in zip(timestamps, timestamps[1:])):
-            raise ValueError("timestamp_ms values must be strictly increasing")
+        intervals = []
+        for group in (self.stage_matches, *self.alternative_matches):
+            if tuple(item.stage_index for item in group) != expected:
+                raise ValueError("stage matches must be contiguous from 1")
+            for left, right in zip(group, group[1:]):
+                if left.source_frame_idx >= right.source_frame_idx:
+                    raise ValueError("source_frame_idx values must be strictly increasing")
+                if left.timestamp_ms >= right.timestamp_ms:
+                    raise ValueError("timestamp_ms values must be strictly increasing")
+            intervals.append(
+                (
+                    group[0].timestamp_ms,
+                    group[-1].timestamp_ms,
+                    group[0].source_frame_idx,
+                    group[-1].source_frame_idx,
+                )
+            )
+        intervals.sort()
+        for left, right in zip(intervals, intervals[1:]):
+            if left[1] + 1000 > right[0] or left[3] >= right[2]:
+                raise ValueError("alternative sequences must be separate by at least 1000 ms")
         return self
 
     @computed_field(alias="frame_ids", return_type=tuple[int, ...])

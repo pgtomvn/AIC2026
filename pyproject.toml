@@ -27,6 +27,10 @@ dependencies = [
 ]
 
 [dependency-groups]
+vbs-archive = [
+  # Offline VISIONE HDF5 feature reader, independent of the competition runtime.
+  "h5py>=3.12,<4",
+]
 asr-colab = [
   "opencv-python-headless>=4.10,<5",
   "faster-whisper>=1.1,<2",
