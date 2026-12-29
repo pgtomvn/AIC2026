@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import sys
 from collections import namedtuple
 from pathlib import Path
 
 import pytest
 
 from scripts import start_vbs_qdrant as launcher
+
+# The launcher refuses to run elsewhere, and only WindowsPath parses drive letters.
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows drive letters")
 
 Usage = namedtuple("Usage", "total used free")
 GIB = 2**30
