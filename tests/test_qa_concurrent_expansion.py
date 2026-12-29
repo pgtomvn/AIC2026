@@ -206,6 +206,18 @@ class _AcquireAfterReasoningReleaseStore(QASessionStore):
         )
 
 
+class _StaleCandidateReadStore(QASessionStore):
+    """Miss the first read, as when the owner commits and releases right after it."""
+
+    stale = True
+
+    def get_candidate_entry(self, candidate_key: str):
+        if self.stale:
+            self.stale = False
+            return None
+        return super().get_candidate_entry(candidate_key)
+
+
 class _Reasoner:
     fingerprint = "concurrency-fake-v1"
 
@@ -441,6 +453,35 @@ def test_cross_pipeline_candidate_cache_uses_sqlite_single_flight(tmp_path: Path
     assert first[0]["answer"] == second[0]["answer"]
     assert first_retriever.calls + second_retriever.calls == 1
     assert reasoner.calls == 1
+
+
+def test_candidate_lease_rechecks_cache_after_prior_owner_releases(tmp_path: Path) -> None:
+    path = tmp_path / "qa-candidate-lease-release-race.sqlite3"
+    reasoner = _Reasoner()
+    retrievers = (_Retriever(1), _Retriever(1))
+    answers = []
+    for number, store_type in enumerate((QASessionStore, _StaleCandidateReadStore)):
+        store = store_type(path)
+        store.initialize()
+        pipeline = VisualQAPipeline(
+            top_k_retrieve=1,
+            retriever=retrievers[number],
+            reasoner=reasoner,
+            image_resolver=_Resolver(),
+            session_store=store,
+            competition_spec=QACompetitionSpec.historical_numeric(),
+        )
+        search_id = f"candidate-lease-{number}"
+        request = QAQueryRequest(search_id, "people holding fruit", "How many?")
+        answers.append(pipeline.search(request, session_id=search_id)[0]["answer"])
+
+    assert answers[0] == answers[1]
+    assert [retriever.calls for retriever in retrievers] == [1, 0]
+    outcome = pipeline.get_search(search_id)["window_outcomes"][0]
+    assert outcome["cache_layers"]["candidate"] == "hit"
+    # The taken-over lease is released, not left to expire.
+    key = f"candidate:{pipeline._candidate_cache_key(retrievers[1], request.event_description, ())}"
+    assert store.acquire_cache_lease(key, "next-owner", ttl_seconds=1.0)
 
 
 def test_reasoning_lease_rechecks_cache_after_prior_owner_releases(tmp_path: Path) -> None:

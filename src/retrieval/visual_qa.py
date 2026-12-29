@@ -1849,22 +1849,24 @@ class VisualQAPipeline:
         if clusters is None:
             candidate_key = self._candidate_cache_key(retriever, event.strip(), filters)
             with self._cache_lock(f"candidate:{candidate_key}"):
-                candidate_entry = sessions.get_candidate_entry(candidate_key)
-                cached_windows = candidate_entry[0] if candidate_entry is not None else None
-                clusters = (
-                    self._hydrate_windows(retriever, cached_windows)
-                    if cached_windows is not None
-                    else None
-                )
-                if clusters is not None:
+
+                def cached_candidates() -> tuple[QACandidateCluster, ...] | None:
+                    nonlocal frozen_windows, candidate_cache_status
+                    entry = sessions.get_candidate_entry(candidate_key)
+                    if entry is None or entry[0] is None:
+                        return None
+                    cached = self._hydrate_windows(retriever, entry[0])
+                    if cached is None:
+                        return None
+                    frozen_windows = entry[0] or ()
                     candidate_cache_status = "hit"
-                    frozen_windows = cached_windows or ()
-                    cached_diagnostics = candidate_entry[1] if candidate_entry else {}
-                    if isinstance(cached_diagnostics.get("channel_statuses"), Mapping):
-                        state["channel_statuses"] = dict(cached_diagnostics["channel_statuses"])
-                    if isinstance(cached_diagnostics.get("retrieval_errors"), Mapping):
-                        state["retrieval_errors"] = dict(cached_diagnostics["retrieval_errors"])
-                else:
+                    for name in ("channel_statuses", "retrieval_errors"):
+                        if isinstance(entry[1].get(name), Mapping):
+                            state[name] = dict(entry[1][name])
+                    return cached
+
+                clusters = cached_candidates()
+                if clusters is None:
                     owner_token = uuid.uuid4().hex
                     lease_key = f"candidate:{candidate_key}"
                     acquired = sessions.acquire_cache_lease(
@@ -1873,27 +1875,8 @@ class VisualQAPipeline:
                     if not acquired:
                         deadline = time.monotonic() + 30.0
                         while time.monotonic() < deadline:
-                            candidate_entry = sessions.get_candidate_entry(candidate_key)
-                            cached_windows = (
-                                candidate_entry[0] if candidate_entry is not None else None
-                            )
-                            clusters = (
-                                self._hydrate_windows(retriever, cached_windows)
-                                if cached_windows is not None
-                                else None
-                            )
+                            clusters = cached_candidates()
                             if clusters is not None:
-                                frozen_windows = cached_windows or ()
-                                candidate_cache_status = "hit"
-                                cached_diagnostics = candidate_entry[1] if candidate_entry else {}
-                                if isinstance(cached_diagnostics.get("channel_statuses"), Mapping):
-                                    state["channel_statuses"] = dict(
-                                        cached_diagnostics["channel_statuses"]
-                                    )
-                                if isinstance(cached_diagnostics.get("retrieval_errors"), Mapping):
-                                    state["retrieval_errors"] = dict(
-                                        cached_diagnostics["retrieval_errors"]
-                                    )
                                 break
                             time.sleep(0.05)
                         if clusters is None:
@@ -1904,42 +1887,46 @@ class VisualQAPipeline:
                         if not acquired:
                             raise RuntimeError("candidate cache lease unavailable")
                         try:
-                            requested_retrieval = min(20, int(retriever.max_clusters))
-                            clusters = retriever.retrieve(
-                                event.strip(),
-                                batch_filters=filters,
-                                max_clusters=requested_retrieval,
-                            )
-                            textual = getattr(retriever, "textual_pipeline", None)
-                            raw_statuses = getattr(textual, "last_channel_statuses", {})
-                            if isinstance(raw_statuses, Mapping):
-                                state["channel_statuses"] = {
-                                    str(name): {
-                                        str(key): value
-                                        for key, value in dict(status).items()
-                                        if key in {"state", "reason_code"}
-                                        and isinstance(value, (str, int, float, bool, type(None)))
+                            # The previous owner may commit and release between our
+                            # cache read and this acquisition. Read again as the owner.
+                            clusters = cached_candidates()
+                            if clusters is None:
+                                requested_retrieval = min(20, int(retriever.max_clusters))
+                                clusters = retriever.retrieve(
+                                    event.strip(),
+                                    batch_filters=filters,
+                                    max_clusters=requested_retrieval,
+                                )
+                                textual = getattr(retriever, "textual_pipeline", None)
+                                raw_statuses = getattr(textual, "last_channel_statuses", {})
+                                if isinstance(raw_statuses, Mapping):
+                                    state["channel_statuses"] = {
+                                        str(name): {
+                                            str(key): value
+                                            for key, value in dict(status).items()
+                                            if key in {"state", "reason_code"}
+                                            and isinstance(value, (str, int, float, bool, type(None)))
+                                        }
+                                        for name, status in raw_statuses.items()
+                                        if isinstance(status, Mapping)
                                     }
-                                    for name, status in raw_statuses.items()
-                                    if isinstance(status, Mapping)
-                                }
-                            raw_errors = getattr(textual, "last_channel_errors", {})
-                            if isinstance(raw_errors, Mapping):
-                                state["retrieval_errors"] = {
-                                    str(name): "channel_unavailable" for name in raw_errors
-                                }
-                            frozen_windows = tuple(
-                                self._safe_window(cluster) for cluster in clusters
-                            )
-                            sessions.put_candidate_set(
-                                candidate_key,
-                                frozen_windows,
-                                diagnostics={
-                                    "channel_statuses": dict(state.get("channel_statuses", {})),
-                                    "retrieval_errors": dict(state.get("retrieval_errors", {})),
-                                },
-                            )
-                            candidate_cache_status = "miss"
+                                raw_errors = getattr(textual, "last_channel_errors", {})
+                                if isinstance(raw_errors, Mapping):
+                                    state["retrieval_errors"] = {
+                                        str(name): "channel_unavailable" for name in raw_errors
+                                    }
+                                frozen_windows = tuple(
+                                    self._safe_window(cluster) for cluster in clusters
+                                )
+                                sessions.put_candidate_set(
+                                    candidate_key,
+                                    frozen_windows,
+                                    diagnostics={
+                                        "channel_statuses": dict(state.get("channel_statuses", {})),
+                                        "retrieval_errors": dict(state.get("retrieval_errors", {})),
+                                    },
+                                )
+                                candidate_cache_status = "miss"
                         finally:
                             sessions.release_cache_lease(lease_key, owner_token)
             frozen_windows = sessions.bind_session_windows(str(session_value), frozen_windows)
